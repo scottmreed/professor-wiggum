@@ -89,6 +89,7 @@ from .types import (
     StepValidationResult,
 )
 from .validators import ALL_VALIDATOR_IDS, validate_mechanism_step_output
+from .step_feedback import retry_feedback_for_validation, validation_signature
 
 
 class _RunPaused(Exception):
@@ -2480,97 +2481,11 @@ class RunCoordinator:
 
     @staticmethod
     def _retry_feedback_for_validation(validation_payload: Dict[str, Any]) -> Dict[str, Any]:
-        failed_checks: List[str] = []
-        guidance_parts: List[str] = []
-        warning_checks: List[str] = []
-        validator_hints: Dict[str, str] = {}
-        checks = validation_payload.get("checks")
-        if isinstance(checks, list):
-            for check in checks:
-                if not isinstance(check, dict):
-                    continue
-                name = str(check.get("name") or "unknown")
-                details = check.get("details")
-                if check.get("passed") is True:
-                    if isinstance(details, dict) and bool(details.get("warning_only")):
-                        warning_checks.append(name)
-                        warnings = details.get("warnings")
-                        if isinstance(warnings, list):
-                            for warning in warnings:
-                                if isinstance(warning, str) and warning.strip():
-                                    guidance_parts.append(f"{name}: {warning.strip()}")
-                                    break
-                        elif isinstance(warnings, str) and warnings.strip():
-                            guidance_parts.append(f"{name}: {warnings.strip()}")
-                        if bool(details.get("retry_recommended")):
-                            guidance_parts.append(
-                                f"{name}: retry recommended with explicit spectator/byproduct carry-through."
-                            )
-                    continue
-                failed_checks.append(name)
-                if isinstance(details, dict):
-                    error_code = details.get("error_code")
-                    fix_suggestions = details.get("fix_suggestions")
-                    if isinstance(error_code, str) and error_code.strip():
-                        guidance_parts.append(f"{name} [{error_code.strip()}]")
-                    if isinstance(fix_suggestions, list):
-                        for suggestion in fix_suggestions:
-                            if isinstance(suggestion, str) and suggestion.strip():
-                                guidance_parts.append(f"{name}: {suggestion.strip()}")
-                                break
-                    error_text = details.get("error") or details.get("message")
-                    if isinstance(error_text, str) and error_text.strip():
-                        # Provide specific guidance for SMILES validation errors
-                        if "Invalid SMILES" in error_text:
-                            guidance_parts.append(f"{name}: Invalid SMILES detected - ensure all chemical structures are valid and parseable by RDKit. Avoid excessive radicals, unclosed rings, and invalid atom symbols.")
-                        elif "balance_check_failed" in error_text:
-                            guidance_parts.append(f"{name}: Atom balance analysis failed - check that all SMILES strings are properly formatted and represent valid chemical structures.")
-                        else:
-                            guidance_parts.append(f"{name}: {error_text.strip()}")
-                if name == "atom_balance":
-                    validator_hints[name] = (
-                        "Ensure current_state and resulting_state conserve atom counts; include expected "
-                        "counterions/byproducts and proton transfer species when required."
-                    )
-                elif name == "dbe_metadata":
-                    validator_hints[name] = (
-                        "Ensure reaction_smirks contains parseable |mech:v1;...| metadata and that "
-                        "bond/electron deltas are consistent with electron_pushes."
-                    )
-                elif name == "state_progress":
-                    validator_hints[name] = (
-                        "Ensure resulting_state is not identical to current_state and reflects forward "
-                        "mechanistic progress toward target products."
-                    )
-        return {
-            "failed_checks": failed_checks,
-            "warning_checks": warning_checks,
-            "guidance": "; ".join(guidance_parts) if guidance_parts else "",
-            "validator_hints": validator_hints,
-        }
+        return retry_feedback_for_validation(validation_payload)
 
     @staticmethod
     def _validation_signature(validation_payload: Dict[str, Any]) -> str:
-        checks = validation_payload.get("checks")
-        compact: List[Dict[str, Any]] = []
-        if isinstance(checks, list):
-            for check in checks:
-                if not isinstance(check, dict):
-                    continue
-                if bool(check.get("passed")):
-                    continue
-                details = check.get("details") if isinstance(check.get("details"), dict) else {}
-                compact.append(
-                    {
-                        "name": str(check.get("name") or ""),
-                        "error": str(details.get("error") or ""),
-                        "message": str(details.get("message") or ""),
-                        "total_delta": details.get("total_delta"),
-                        "balanced": details.get("balanced"),
-                    }
-                )
-        payload = json.dumps(compact, sort_keys=True)
-        return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+        return validation_signature(validation_payload)
 
     def _attempt_candidate_rescue(
         self,
