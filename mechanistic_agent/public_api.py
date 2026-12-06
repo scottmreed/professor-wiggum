@@ -246,7 +246,7 @@ def _harness_canonical(smiles: str) -> str:
     carry a CXSMILES ``|^1:n|`` tag), so states compare exactly as in a run."""
     plain = _canonical_or_none(smiles) or str(smiles)
     try:
-        canonical, _ = _canonicalise_candidate_smiles(plain)
+        canonical, _ = _canonicalise_candidate_smiles(plain, backend_config=_CONFIG)
     except Exception:  # noqa: BLE001 - leave it for the checker to report
         canonical = None
     return canonical or plain
