@@ -120,6 +120,7 @@ Other models' lanes and results, docs, and leaderboard or CLI code never trigger
   - `training_data/eval_tiers.json`
   - `training_data/flower_mechanisms_100.json`
 - To create and run **custom eval sets without FlowER data**, see [docs/custom_eval_sets.md](docs/custom_eval_sets.md) (author JSON, import via `POST /api/eval_sets/import_template`, then run with `--eval-set-id` or the runset API).
+- The CbyD product-blind benchmark ([docs/cbyd_benchmark.md](docs/cbyd_benchmark.md), `mechanistic_agent/cbyd/`, `scripts/cbyd_benchmark.py`) is an auxiliary external-literature suite, never a leaderboard tier. Its sealed `test_holdout` split is never imported into the DB; the exporter refuses it without `--official-run-reason` and `--actor` and logs each opening.
 - The leaderboard holdout suite is generated from `FlowER ... /test.txt` and stored separately under:
   - `training_data/leaderboard_holdout/`
 - Holdout eval sets are marked `purpose=leaderboard_holdout` and hidden from UI example/eval menus.
