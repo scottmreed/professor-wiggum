@@ -129,6 +129,15 @@ def _validation_error_text(validation: Any) -> Optional[str]:
     return None
 
 
+def _case_temperature(input_payload: Dict[str, Any], default: float) -> float:
+    """A case's own ``temperature_celsius`` (as the harness eval uses it), else the CLI value."""
+    value = input_payload.get("temperature_celsius")
+    try:
+        return float(value) if value is not None else float(default)
+    except (TypeError, ValueError):
+        return float(default)
+
+
 def _extract_eval_run_diagnostics(snapshot: Dict[str, Any]) -> Dict[str, Optional[str]]:
     run_status = _first_text_value(snapshot.get("status"))
     failure_reason: Optional[str] = None
@@ -1570,6 +1579,7 @@ def _run_baseline_eval_set(
         prods = [str(p) for p in input_payload.get("products", [])]
         if not sm or not prods:
             continue
+        case_temperature = _case_temperature(input_payload, temperature)
 
         expected = case.get("expected") or {}
         if not isinstance(expected, dict):
@@ -1581,7 +1591,7 @@ def _run_baseline_eval_set(
                 products=prods,
                 model=model_name,
                 thinking_level=thinking_level,
-                temperature_celsius=temperature,
+                temperature_celsius=case_temperature,
                 ph=ph,
                 timeout=timeout,
                 llm_seed=llm_seed,

@@ -114,6 +114,33 @@ collisions.
 Published reactions may be in model training data: report results as an **external
 literature benchmark**, with the model id and date.
 
+## Scoring a run (`scripts/cbyd_run_report.py`, M1b)
+
+```bash
+python scripts/cbyd_run_report.py --eval-run-id <harness_id> --eval-run-id <baseline_id> --suite cbyd_v1 --split dev
+```
+
+`mechanistic_agent/cbyd/run_report.py` reads each case result from the store and takes the
+**predicted product set** from the last `resulting_state` of the chosen path. Harness runs read
+it from the run snapshot (`quality_scoring.steps_from_snapshot`, so steps dropped by a backtrack
+never count), and baseline runs from `summary.baseline_steps`. Neither mode stores a separate
+product list. With `--hide-products` the run ends when the model declares `final_step`, so the
+last state is its answer. That set goes to `scoring.score_case` against the split's
+evaluator-only `products`.
+
+The run's own checks are passed through unchanged under `mechanism_internal`: quality_v1
+`step_validity` and closure grade, and, for harness runs, the `mechanism_audit` grade,
+`unresolved_steps`, `net_left`/`net_right`, findings and acceptance kinds. Baseline runs have no
+audit (`audit_grade = "not_run"`). Aggregates use `cluster_bootstrap` over the split's
+`component`.
+
+Each case gets one failure label, the first that applies: `timeout` (a `runtime_limit`
+event), `no_answer`, `wrong_constitution`, `wrong_stereo`, `invalid_path` (strict product match
+but an invalid step, an audit grade other than exact/reconciled, or unresolved flags), or
+`correct`. The case's QC `eligibility_reasons` are listed with it. The tool scores only
+`explore`, `dev` and `calibration`, and refuses the sealed split. Reports are written under
+`<data_root>/evals/cbyd/<suite>/reports/`.
+
 ## Not built yet (tracked in the PRD)
 
 - A DB purpose for CbyD frozen splits. The Wiggum DB knows only `general` and
@@ -121,8 +148,7 @@ literature benchmark**, with the model id and date.
   few-shot curation by hand until a `cbyd_calibration` purpose and its checks in
   `eval`, `baseline`, `evolve_harness.py`, retrieval and the UI land. The sealed split
   is never imported, which is why the exporter refuses it.
-- The run adapter (`run_challenge.py`) that reads predicted products from eval results
-  into `scoring.score_case`, and failure triage by family (M1b/M3).
+- Failure triage by reaction family (M3); M1b's per-case taxonomy is below.
 - A spy that fakes every LLM, subagent, bridge and retrieval boundary. The current test
   proves the blind payload holds no privileged value and that `--hide-products` keeps
   the product out of the run state.
