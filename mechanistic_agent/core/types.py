@@ -852,12 +852,25 @@ class RunConfig:
     # once (coordinator "second path"). Interactive runs keep the pause.
     unattended: bool = False
     max_path_restarts: int = 1
+    # Products hidden only: also restart a path the model declared finished when
+    # its overall equation does not balance, and keep the better-graded path. Off
+    # by default: on the stored CbyD dev100 harness runs 14 of 86 finished paths
+    # meet the condition and 7 of those already have the correct product, so the
+    # audit grade does not tell a wrong route from a right one well enough.
+    restart_on_poor_audit: bool = False
     # Each path gets max_runtime_seconds; this bounds the whole run. None = twice that.
     max_total_runtime_seconds: Optional[float] = None
     # Before validation, carry current-state species that the SMIRKS does not
     # touch and the model dropped from resulting_state, when that alone makes
     # the step heavy-atom balanced (core/spectators.py).
     spectator_carry_enabled: bool = True
+    # Restore stereo descriptors the model dropped from atoms a step does not
+    # touch (core/stereo_carry.py). It never rejects a step. Off by default: on
+    # the stored CbyD dev100 harness runs it restores something in 8 of 343
+    # steps and changes no final product, because the stereo those runs lose is
+    # at new or reacting centres, which only the model can assign. A drop is
+    # reported as ``stereo_dropped`` either way.
+    stereo_carry_enabled: bool = False
     candidate_rescue_enabled: bool = True
     step_mapping_enabled: bool = True
     arrow_push_annotation_enabled: bool = True

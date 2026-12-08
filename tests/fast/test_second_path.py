@@ -201,7 +201,9 @@ def test_restart_budget_of_zero_turns_restarts_off(tmp_path) -> None:
 def test_finished_path_with_an_unbalanced_equation_gets_a_second_attempt_and_the_better_one_is_kept(tmp_path) -> None:
     # Path 1 finishes on a state that conjures a carbon; path 2 finishes balanced.
     proposals = _Proposals(["CCOC", "FINAL", "CCO", "FINAL"])
-    store, run_id, coordinator, state = _setup(tmp_path, proposals, {"CCOC": UNBALANCED, "CCO": BALANCED_1})
+    store, run_id, coordinator, state = _setup(
+        tmp_path, proposals, {"CCOC": UNBALANCED, "CCO": BALANCED_1}, restart_on_poor_audit=True
+    )
     coordinator._run_mechanism_loop(state, threading.Event(), harness=None)
 
     (restart,) = _events(store, run_id, "path_restarted")
@@ -218,7 +220,9 @@ def test_finished_path_with_an_unbalanced_equation_gets_a_second_attempt_and_the
 def test_first_finished_path_is_restored_when_the_second_attempt_is_no_better(tmp_path) -> None:
     # Path 1 finishes unbalanced; path 2 dead-ends at its first step.
     proposals = _Proposals(["CCOC", "FINAL", "dead", "dead"])
-    store, run_id, coordinator, state = _setup(tmp_path, proposals, {"CCOC": UNBALANCED, "dead": None})
+    store, run_id, coordinator, state = _setup(
+        tmp_path, proposals, {"CCOC": UNBALANCED, "dead": None}, restart_on_poor_audit=True
+    )
     coordinator._run_mechanism_loop(state, threading.Event(), harness=None)
 
     (selected,) = _events(store, run_id, "path_selected")
@@ -231,9 +235,19 @@ def test_first_finished_path_is_restored_when_the_second_attempt_is_no_better(tm
     assert len(declared) == 1 and declared[0]["restored"] is True
 
 
+def test_unbalanced_finished_path_is_not_restarted_unless_asked(tmp_path) -> None:
+    proposals = _Proposals(["CCOC", "FINAL", "CCO", "FINAL"])
+    store, run_id, coordinator, state = _setup(tmp_path, proposals, {"CCOC": UNBALANCED, "CCO": BALANCED_1})
+    coordinator._run_mechanism_loop(state, threading.Event(), harness=None)
+    assert not _events(store, run_id, "path_restarted")
+    assert state.declared_complete is True and _path(store, run_id) == ["CCOC"]
+
+
 def test_balanced_finished_path_is_never_restarted(tmp_path) -> None:
     proposals = _Proposals(["CCO", "FINAL"])
-    store, run_id, coordinator, state = _setup(tmp_path, proposals, {"CCO": BALANCED_1})
+    store, run_id, coordinator, state = _setup(
+        tmp_path, proposals, {"CCO": BALANCED_1}, restart_on_poor_audit=True
+    )
     coordinator._run_mechanism_loop(state, threading.Event(), harness=None)
     assert not _events(store, run_id, "path_restarted")
     assert len(proposals.guidance) == 2

@@ -283,12 +283,14 @@ class RunCoordinator:
             ),
             unattended=self._coerce_bool(config.get("unattended", False), False),
             max_path_restarts=max(0, self._coerce_int(config.get("max_path_restarts", 1), 1)),
+            restart_on_poor_audit=self._coerce_bool(config.get("restart_on_poor_audit", False), False),
             max_total_runtime_seconds=(
                 self._coerce_float(config.get("max_total_runtime_seconds"), 0.0) or None
                 if config.get("max_total_runtime_seconds") is not None
                 else None
             ),
             spectator_carry_enabled=self._coerce_bool(config.get("spectator_carry_enabled", True), True),
+            stereo_carry_enabled=self._coerce_bool(config.get("stereo_carry_enabled", False), False),
             candidate_rescue_enabled=self._coerce_bool(config.get("candidate_rescue_enabled", True), True),
             step_mapping_enabled=self._coerce_bool(config.get("step_mapping_enabled", True), True),
             arrow_push_annotation_enabled=self._coerce_bool(
@@ -1716,7 +1718,9 @@ class RunCoordinator:
             "repeat_failure_signature_limit",
             "reproposal_on_retry_exhausted",
             "spectator_carry_enabled",
+            "stereo_carry_enabled",
             "max_path_restarts",
+            "restart_on_poor_audit",
         }
     )
 
@@ -4137,6 +4141,7 @@ class RunCoordinator:
                     self._carry_into_output(
                         state, candidate, maybe_output, retry_index=retry_index, after_rescue=True
                     )
+                    self._carry_stereo_into_output(state, candidate, maybe_output, retry_index=retry_index)
                     rescued_validation_result = validate_mechanism_step_output(
                         maybe_output,
                         dbe_policy=state.run_config.dbe_policy,
@@ -4455,7 +4460,87 @@ class RunCoordinator:
         balanced (``core/spectators.carry_spectators``). Unverified runs only.
         """
         output = mechanism_result.output if isinstance(mechanism_result.output, dict) else None
-        return self._carry_into_output(state, candidate, output, retry_index=retry_index)
+        carried = self._carry_into_output(state, candidate, output, retry_index=retry_index)
+        self._carry_stereo_into_output(state, candidate, output, retry_index=retry_index)
+        return carried
+
+    def _carry_stereo_into_output(
+        self,
+        state: RunState,
+        candidate: Dict[str, Any],
+        output: Optional[Dict[str, Any]],
+        *,
+        retry_index: int = 0,
+    ) -> None:
+        """Restore stereo descriptors the model dropped from atoms the step does not
+        touch (``core/stereo_carry.carry_stereo``), in place, when
+        ``stereo_carry_enabled`` is set. Unverified runs only.
+
+        A defined element that ends up undefined is reported as ``stereo_dropped``
+        whether or not the repair is enabled; a step is never failed here."""
+        if state.mode != "unverified":
+            return
+        repair_enabled = bool(getattr(state.run_config, "stereo_carry_enabled", False))
+        if not output:
+            return
+        current = [str(x) for x in output.get("current_state") or []]
+        resulting = [str(x) for x in output.get("resulting_state") or []]
+        if not current or not resulting:
+            return
+        try:
+            from .stereo_carry import carry_stereo, stereo_counts
+
+            before = stereo_counts(current)
+            if not before["defined"]:
+                return
+            proposed = stereo_counts(resulting)
+            repair = carry_stereo(current, resulting) if repair_enabled and proposed["undefined"] else None
+            base = {
+                "attempt": state.step_index + 1,
+                "retry_index": retry_index,
+                "candidate_rank": candidate.get("rank"),
+                "candidate_id": candidate.get("candidate_id"),
+            }
+            if repair:
+                output["resulting_state"] = list(repair["resulting_state"])
+                output["stereo_carried"] = list(repair["restored"])
+                output.setdefault("resulting_state_as_proposed", resulting)
+                # A product drawn without its stereo did not match a stereo-defined
+                # target; with the descriptors back it may.
+                if state.run_input.products and not output.get("contains_target_product"):
+                    from mechanistic_agent.smiles_utils import assess_target_product_state
+
+                    target_state = assess_target_product_state(
+                        current_state=current,
+                        resulting_state=list(repair["resulting_state"]),
+                        target_products=list(state.run_input.products),
+                        starting_materials=list(state.run_input.starting_materials or []),
+                        allowed_extra_species=list(getattr(state, "allowed_extra_species", None) or []),
+                    )
+                    if target_state.get("contains_target_product"):
+                        output["contains_target_product"] = True
+                self.store.append_event(
+                    state.run_id,
+                    "stereo_carried",
+                    {
+                        **base,
+                        "restored": list(repair["restored"]),
+                        "resulting_state_as_proposed": resulting,
+                        "resulting_state": list(repair["resulting_state"]),
+                        "contains_target_product": bool(output.get("contains_target_product")),
+                    },
+                    step_name="mechanism_synthesis",
+                )
+            after = stereo_counts([str(x) for x in output.get("resulting_state") or []])
+            if after["defined"] < before["defined"] and after["undefined"] > before["undefined"]:
+                self.store.append_event(
+                    state.run_id,
+                    "stereo_dropped",
+                    {**base, "level": "warning", "before": before, "after": after},
+                    step_name="mechanism_synthesis",
+                )
+        except Exception:  # noqa: BLE001 - a bookkeeping repair must never break a step
+            return
 
     def _carry_into_output(
         self,
@@ -5150,10 +5235,15 @@ class RunCoordinator:
             return ""
 
     def _restart_on_poor_audit(self, state: RunState, ctx: "_LoopContext") -> bool:
-        """A path the model declared finished whose overall equation does not balance
-        (products hidden, so nothing else tells a wrong route from a right one) gets
-        one restart; the better of the two paths is kept at the end."""
-        if not (self._second_path_enabled(state) and state.run_config.hide_products):
+        """Opt-in (``restart_on_poor_audit``): a path the model declared finished whose
+        overall equation does not balance (products hidden, so nothing else tells a
+        wrong route from a right one) gets one restart; the better of the two paths
+        is kept at the end."""
+        if not (
+            self._second_path_enabled(state)
+            and state.run_config.hide_products
+            and getattr(state.run_config, "restart_on_poor_audit", False)
+        ):
             return False
         if state.path_restarts >= max(0, int(state.run_config.max_path_restarts)):
             return False
