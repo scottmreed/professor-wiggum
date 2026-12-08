@@ -51,7 +51,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 QUALITY_VERSION = "quality_v1"
@@ -114,6 +114,9 @@ class QualityStep:
     resulting_state: List[str]
     reaction_smirks: str = ""
     electron_pushes: Any = None
+    # Reactants a harness rescue added for this step, already folded into
+    # ``current_state`` (see ``steps_from_snapshot``). Empty for baseline steps.
+    added_reactants: List[str] = field(default_factory=list)
 
 
 # --------------------------------------------------------------------------- chemistry helpers
@@ -446,7 +449,7 @@ def score_step(step: QualityStep, starting_materials: Sequence[str], products: S
     progress = Counter(_canon_list(step.current_state)) != Counter(_canon_list(step.resulting_state))
     conserved, conserved_error = _electron_conserved(step)
     checks = {"atom_balance": balanced, "arrows": arrows_ok, "smirks_matches_states": smirks_ok, "state_progress": progress}
-    return {
+    scored = {
         "step_index": step.step_index,
         "checks": checks,
         "valid": all(checks.values()),
@@ -455,6 +458,9 @@ def score_step(step: QualityStep, starting_materials: Sequence[str], products: S
         "errors": {k: v for k, v in {"atom_balance": None if balanced else balance_detail,
                                        "arrows": arrows_error, "electron_conservation": conserved_error}.items() if v},
     }
+    if step.added_reactants:
+        scored["additions"] = list(step.added_reactants)
+    return scored
 
 
 # --------------------------------------------------------------------------- path-level checks
@@ -752,9 +758,35 @@ def steps_from_snapshot(snapshot: Mapping[str, Any]) -> List[QualityStep]:
                     smirks = str(out.get("raw_reaction_smirks") or out.get("reaction_smirks") or "")
                     pushes = out.get("electron_pushes")
                     break
-        path.append(QualityStep(index, list(payload.get("current_state") or []),
-                                list(payload.get("resulting_state") or []), smirks, pushes))
+        current, added = _with_added_reactants(payload)
+        path.append(QualityStep(index, current, list(payload.get("resulting_state") or []),
+                                smirks, pushes, added))
     return path
+
+
+def _with_added_reactants(payload: Mapping[str, Any]) -> Tuple[List[str], List[str]]:
+    """The state a harness step was validated on: its recorded ``current_state`` plus
+    the rescue ``add_reactants`` the coordinator merged in before validating.
+
+    The acceptance event records the state before the rescue, so without this a step
+    the harness validated with one added water scores as unbalanced. An introduced
+    species written into ``current_state`` is what a baseline step does directly, and
+    it is judged the same way from here on (reagents and connectivity checks). The
+    added products are already in ``resulting_state``."""
+    current = list(payload.get("current_state") or [])
+    additions = payload.get("rescue_additions") if isinstance(payload.get("rescue_additions"), Mapping) else {}
+    held = set(_canon_list(current))
+    added: List[str] = []
+    for species in additions.get("add_reactants") or []:
+        text = str(species or "").strip()
+        keys = _canon_list([text])
+        # As the coordinator merges: an addition the state already holds is skipped.
+        if not text or not keys or all(key in held for key in keys):
+            continue
+        current.append(text)
+        added.append(text)
+        held.update(keys)
+    return current, added
 
 
 def score_snapshot_quality(snapshot: Mapping[str, Any], expected: Optional[Mapping[str, Any]]) -> Dict[str, Any]:

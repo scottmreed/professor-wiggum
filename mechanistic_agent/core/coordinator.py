@@ -3417,6 +3417,16 @@ class RunCoordinator:
                 if move.kind == "lone_pair" and move.source_atom is not None:
                     parsed_pushes.append((int(move.source_atom), int(move.target_atom), 2))
                     continue
+                # Any other atom-sourced move (``et:`` electron transfer, ``rad:``
+                # radical contribution) is complete without a bond. Dropping them
+                # left a step made only of such moves (Li or Zn giving one
+                # electron to a substrate) with no pushes, and the candidate was
+                # rejected as ``invalid_electron_pushes``.
+                if move.source_atom is not None and move.bond_start is None and move.bond_end is None:
+                    parsed_pushes.append(
+                        (int(move.source_atom), int(move.target_atom), int(move.electrons or 2))
+                    )
+                    continue
                 source_ref = move.through_atom if move.through_atom is not None else move.bond_end
                 if source_ref is None:
                     continue
@@ -4090,6 +4100,9 @@ class RunCoordinator:
                         "add_products": add_products,
                         "dbe_adjustment_hint": rescue_output.get("dbe_adjustment_hint"),
                     }
+                    self._carry_into_output(
+                        state, candidate, maybe_output, retry_index=retry_index, after_rescue=True
+                    )
                     rescued_validation_result = validate_mechanism_step_output(
                         maybe_output,
                         dbe_policy=state.run_config.dbe_policy,
@@ -4407,9 +4420,26 @@ class RunCoordinator:
         species) and only when the repair alone makes the step fully
         balanced (``core/spectators.carry_spectators``). Unverified runs only.
         """
+        output = mechanism_result.output if isinstance(mechanism_result.output, dict) else None
+        return self._carry_into_output(state, candidate, output, retry_index=retry_index)
+
+    def _carry_into_output(
+        self,
+        state: RunState,
+        candidate: Dict[str, Any],
+        output: Optional[Dict[str, Any]],
+        *,
+        retry_index: int = 0,
+        after_rescue: bool = False,
+    ) -> Optional[List[str]]:
+        """Run the spectator carry on a step output dict, in place.
+
+        Also called on a rescued step (``after_rescue``): the rescue adds the
+        reagent the SMIRKS needs, so only then are all SMIRKS reactants in the
+        current state and the carry can restore what the model dropped.
+        """
         if state.mode != "unverified" or not state.run_config.spectator_carry_enabled:
             return None
-        output = mechanism_result.output if isinstance(mechanism_result.output, dict) else None
         if not output:
             return None
         smirks = str(output.get("reaction_smirks") or candidate.get("reaction_smirks") or "")
@@ -4427,8 +4457,8 @@ class RunCoordinator:
             return None
         carried = list(repair["carried"])
         output["resulting_state"] = list(repair["resulting_state"])
-        output["spectators_carried"] = carried
-        output["resulting_state_as_proposed"] = resulting
+        output["spectators_carried"] = [str(x) for x in output.get("spectators_carried") or []] + carried
+        output.setdefault("resulting_state_as_proposed", resulting)
         self.store.append_event(
             state.run_id,
             "spectators_carried",
@@ -4440,6 +4470,7 @@ class RunCoordinator:
                 "carried": carried,
                 "resulting_state_as_proposed": resulting,
                 "resulting_state": list(repair["resulting_state"]),
+                "after_rescue": bool(after_rescue),
             },
             step_name="mechanism_synthesis",
         )
@@ -5126,11 +5157,67 @@ class RunCoordinator:
             next_note=f"{backtrack_note} {applied}".strip() if backtrack_note else applied,
         )
 
+    _PREVALIDATION_FIXES: Dict[str, str] = {
+        "intermediate_degenerate_species": (
+            "a bare ion or a one-heavy-atom molecule cannot be the focal intermediate; give the species "
+            "that changes in this step and keep small by-products in resulting_state"
+        ),
+        "intermediate_disconnected_species": (
+            "give one connected species as intermediate_smiles; list the others in resulting_state"
+        ),
+        "intermediate_smiles_invalid": "intermediate_smiles did not parse; rewrite it as valid SMILES",
+        "resulting_state_invalid": "resulting_state must be a list of valid SMILES",
+    }
+
+    @classmethod
+    def _prevalidation_rejection_notes(cls, rejected: Any, *, limit: int = 6) -> List[str]:
+        """One line per candidate the proposal tool refused before validation.
+
+        ``"<species>: <reason code> - <what to change>"``. Without it the model
+        was told only that its proposal "had no executable candidates" and
+        re-sent the same step every round.
+        """
+        notes: List[str] = []
+        for item in list(rejected or [])[:limit]:
+            if not isinstance(item, dict):
+                continue
+            error = item.get("validation_error") if isinstance(item.get("validation_error"), dict) else {}
+            species = str(item.get("intermediate_smiles") or error.get("input") or "?").strip()
+            if len(species) > 80:
+                species = species[:79] + "…"
+            reason = str(item.get("reason") or item.get("chemistry_error_code") or error.get("code") or "rejected")
+            fix = cls._PREVALIDATION_FIXES.get(reason)
+            if fix is None:
+                message = str(error.get("message") or "").strip()
+                if reason.startswith("reaction_smirks"):
+                    fix = "reaction_smirks was not usable" + (f" ({message[:160]})" if message else "")
+                    fix += "; map every atom that changes and keep both sides parseable"
+                else:
+                    fix = message[:200] or "rewrite this candidate"
+            notes.append(f"{species}: {reason} - {fix}")
+        return notes
+
+    @staticmethod
+    def _prevalidation_rejection_signature(rejected: Any) -> frozenset:
+        """What a round's refused candidates were, to spot an identical next round."""
+        from mechanistic_agent.species_identity import species_key
+
+        signature = set()
+        for item in list(rejected or []):
+            if not isinstance(item, dict):
+                continue
+            error = item.get("validation_error") if isinstance(item.get("validation_error"), dict) else {}
+            species = str(item.get("intermediate_smiles") or error.get("input") or "")
+            reason = str(item.get("reason") or item.get("chemistry_error_code") or "")
+            signature.add((species_key(species) or species, reason))
+        return frozenset(signature)
+
     def _thread_record_failed_round(
         self,
         state: RunState,
         candidate_attempts: List[Tuple[Dict[str, Any], Dict[str, Any]]],
         proposal_quality_summary: Dict[str, Any],
+        rejected_candidates: Optional[List[Dict[str, Any]]] = None,
     ) -> None:
         """Turn a rejected proposal round into avoid notes for the step's next turn."""
         thread = state.conversation_thread
@@ -5144,7 +5231,10 @@ class RunCoordinator:
             smirks = str(candidate.get("reaction_smirks") or "")
             label = candidate.get("intermediate_smiles") or "?"
             notes.append(f"{label}" + (f" via {smirks[:140]}" if smirks else "") + f" — failed: {reason}")
-        if not candidate_attempts:
+        prevalidation_notes = self._prevalidation_rejection_notes(rejected_candidates)
+        if not candidate_attempts and prevalidation_notes:
+            notes.extend(prevalidation_notes)
+        elif not candidate_attempts:
             rejected = int(proposal_quality_summary.get("rejected_candidate_count") or 0)
             notes.append(
                 "previous proposal had no executable candidates"
@@ -5667,6 +5757,9 @@ class RunCoordinator:
         max_steps = max(1, state.run_config.max_steps)
         reproposals_by_step: Dict[int, int] = {}
         reproposal_hints: Dict[int, Dict[str, Any]] = {}
+        # Last round's pre-validation rejections per step: an identical next
+        # round (after the model was told why) ends the reproposals early.
+        prevalidation_signatures: Dict[int, frozenset] = {}
         self._configure_loop_state_mapping(state, harness)
 
         while state.step_index < max_steps:
@@ -5894,7 +5987,14 @@ class RunCoordinator:
                     step_name="mechanism_step_proposal",
                 )
                 if not validated:
-                    self._thread_record_failed_round(state, candidate_attempts, proposal_quality_summary)
+                    self._thread_record_failed_round(
+                        state,
+                        candidate_attempts,
+                        proposal_quality_summary,
+                        rejected_candidates=[
+                            item for item in (proposal_output.get("rejected_candidates") or []) if isinstance(item, dict)
+                        ] if isinstance(proposal_output, dict) else None,
+                    )
 
                 step_number = state.step_index + 1
                 proposal_hint_payload = reproposal_hints.get(step_number, {}) or {}
@@ -6113,6 +6213,17 @@ class RunCoordinator:
                         step_key = state.step_index + 1
                         reproposals_by_step[step_key] = reproposals_by_step.get(step_key, 0) + 1
                         current_reproposals = reproposals_by_step[step_key]
+                        rejected_items = [
+                            item for item in (proposal_output.get("rejected_candidates") or []) if isinstance(item, dict)
+                        ] if isinstance(proposal_output, dict) else []
+                        prevalidation_notes = self._prevalidation_rejection_notes(rejected_items)
+                        rejection_signature = self._prevalidation_rejection_signature(rejected_items)
+                        identical_round = bool(rejection_signature) and (
+                            prevalidation_signatures.get(step_key) == rejection_signature
+                        )
+                        prevalidation_signatures[step_key] = rejection_signature
+                        if prevalidation_notes:
+                            reproposal_hints[step_key] = {"rejection_notes": prevalidation_notes}
                         self.store.append_event(
                             state.run_id,
                             "mechanism_reproposal_requested",
@@ -6122,10 +6233,14 @@ class RunCoordinator:
                                 "candidate_count": len(candidates),
                                 "rejected_candidate_count": rejected_candidate_count,
                                 "reproposal_count": current_reproposals,
+                                "rejection_notes": prevalidation_notes,
+                                "identical_to_previous_round": identical_round,
                             },
                             step_name="mechanism_step_proposal",
                         )
-                        if current_reproposals >= max(1, int(state.run_config.max_reproposals_per_step or 4)):
+                        if identical_round or current_reproposals >= max(
+                            1, int(state.run_config.max_reproposals_per_step or 4)
+                        ):
                             self.store.append_event(
                                 state.run_id,
                                 "mechanism_reproposal_limit_reached",
@@ -6695,9 +6810,52 @@ class RunCoordinator:
             steps.append(step_for_audit(payload, fallback_additions=fallback))
         return steps
 
+    def _run_already_failed(self, state: RunState) -> bool:
+        """True when the mechanism loop ended the run as failed before the audit."""
+        getter = getattr(self.store, "get_run_row", None)
+        if getter is None:
+            return False
+        try:
+            row = getter(state.run_id) or {}
+        except Exception:  # noqa: BLE001 - the audit must not depend on this lookup
+            return False
+        return str(dict(row).get("status") or "") == "failed"
+
+    def _audit_stopped_path(self, state: RunState) -> None:
+        """Audit the accepted steps of a run that paused before finishing.
+
+        A paused run used to carry no audit at all, so a report could not tell a
+        clean partial path from a broken one. The audit is marked incomplete and
+        no reconciliation call is made; a resumed run emits its own final audit
+        later, and readers take the last one."""
+        from mechanistic_agent.core.mechanism_audit import audit_mechanism
+
+        try:
+            path_steps = self._chosen_path_steps(state.run_id)
+            if not path_steps:
+                return
+            final_state = [str(item) for item in path_steps[-1].get("resulting_state") or state.current_state or []]
+            audit = audit_mechanism(
+                starting=[str(item) for item in state.run_input.starting_materials or []],
+                targets=[str(item) for item in state.run_input.products or []],
+                steps=path_steps,
+                final_state=final_state,
+                reagent_pool=self._balance_reagent_pool(state),
+                declared_catalysts=list(state.run_input.catalysts or []),
+                path_complete=False,
+            )
+            self.store.append_event(
+                state.run_id,
+                "mechanism_audit",
+                audit,
+                step_name="overall_balance_reconciliation",
+            )
+        except Exception:  # noqa: BLE001 - a diagnostic must never break the pause
+            return
+
     def _run_overall_balance_reconciliation(self, state: RunState) -> None:
         from mechanistic_agent.balance import assess_balance_diagnostics
-        from mechanistic_agent.core.mechanism_audit import audit_mechanism
+        from mechanistic_agent.core.mechanism_audit import audit_mechanism, unapplied_products
 
         path_steps = self._chosen_path_steps(state.run_id)
         final_state = list(state.current_state or [])
@@ -6711,8 +6869,11 @@ class RunCoordinator:
         for step in path_steps:
             additions = step.get("rescue_additions") or {}
             left_species.extend(str(item) for item in additions.get("add_reactants") or [])
-            right_species.extend(str(item) for item in additions.get("add_products") or [])
+            # add_products are already in the accepted resulting state (and so in the
+            # final state when they survive); only ones a record kept apart count here.
+            right_species.extend(unapplied_products(step))
 
+        path_complete = not self._run_already_failed(state)
         audit = audit_mechanism(
             starting=[str(item) for item in state.run_input.starting_materials or []],
             targets=[str(item) for item in state.run_input.products or []],
@@ -6720,6 +6881,7 @@ class RunCoordinator:
             final_state=final_state,
             reagent_pool=self._balance_reagent_pool(state),
             declared_catalysts=list(state.run_input.catalysts or []),
+            path_complete=path_complete,
         )
         self.store.append_event(
             state.run_id,
@@ -6769,6 +6931,9 @@ class RunCoordinator:
 
         if (
             state.mode == "unverified"
+            # A run that already failed has no finished equation to reconcile: asking
+            # the model for missing reagents of a partial path spends a call for nothing.
+            and path_complete
             and not audit_reconciled
             and not bool(initial_diagnostics.get("balanced"))
             and str(initial_diagnostics.get("classification") or "") != "invalid_species"
@@ -7323,6 +7488,8 @@ class RunCoordinator:
                     self._run_overall_balance_reconciliation(state)
 
             if state.paused:
+                if state.mode == "unverified":
+                    self._audit_stopped_path(state)
                 return
             if hasattr(self.store, "get_run_row"):
                 post_loop = self.store.get_run_row(run_id)  # type: ignore[attr-defined]

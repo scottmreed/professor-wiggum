@@ -328,3 +328,18 @@ def test_dropped_spare_equivalent_of_a_heavy_reagent_is_still_a_deficit() -> Non
     audit = audit_mechanism(starting=[TFA, TFA, BOC], targets=[AMINE], steps=[step1, step2])
     assert audit["grade"] == "approximate"
     assert audit["dropped_species"] == []
+
+
+def test_incomplete_path_is_never_exact_or_reached() -> None:
+    steps = [_step(1, ["CCO", "[H+]"], ["CC[OH2+]"])]
+    complete = audit_mechanism(starting=["CCO", "[H+]"], targets=[], steps=steps)
+    stopped = audit_mechanism(
+        starting=["CCO", "[H+]"], targets=[], steps=steps, path_complete=False
+    )
+    assert complete["path_complete"] is True
+    assert complete["grade"] == "exact"
+    # With hidden products the target set is empty, so "reached" used to be vacuously true.
+    assert stopped["path_complete"] is False
+    assert stopped["targets_reached"] is False
+    assert stopped["grade"] == "approximate"
+    assert {"type": "path_incomplete"} in stopped["findings"]

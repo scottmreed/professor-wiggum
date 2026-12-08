@@ -2260,7 +2260,7 @@ def _is_degenerate_intermediate_smiles(smiles: str) -> Tuple[bool, str]:
     text = str(smiles or "").strip()
     if not text:
         return True, "intermediate_empty"
-    if "." in text:
+    if "." in text.split(" |", 1)[0]:
         return True, "intermediate_disconnected_species"
 
     degenerate_exact = {
@@ -2293,11 +2293,57 @@ def _is_degenerate_intermediate_smiles(smiles: str) -> Tuple[bool, str]:
     except Exception:
         return True, "intermediate_invalid_smiles"
 
+    # A species that holds a d-block metal is a real intermediate even with one
+    # heavy atom: a surface or mononuclear hydride ([PdH2], [NiH2]) or the bare
+    # metal a catalytic step returns ([Pd]). Rejecting them stopped every
+    # hydrogenation and transfer-hydrogenolysis run at its first metal step.
+    if any(atom.GetAtomicNum() in _D_BLOCK_ATOMIC_NUMBERS for atom in mol.GetAtoms()):
+        return False, ""
+
     atom_count = int(mol.GetNumAtoms())
     heavy_atoms = sum(1 for atom in mol.GetAtoms() if atom.GetAtomicNum() > 1)
     if atom_count <= 1 or heavy_atoms <= 1:
         return True, "intermediate_degenerate_species"
     return False, ""
+
+
+_D_BLOCK_ATOMIC_NUMBERS = frozenset([*range(21, 31), *range(39, 49), 57, *range(72, 81), 89, *range(104, 113)])
+
+
+def _focal_fragment_of_ion_pair(smiles: str, current_state: Optional[List[str]] = None) -> str:
+    """The fragment of a dotted intermediate that the step makes.
+
+    A step's focal species is often an ion pair (``CC[NH+](CC)CC.[I-]`` after a
+    base takes HI). It is one species to the chemist, so it is reduced to its
+    heaviest fragment that the current state does not already hold (the
+    heaviest fragment when it holds them all) instead of being refused as
+    disconnected. A string without a dot is returned unchanged, and so is a
+    dotted string with no charged fragment: several neutral molecules are not
+    an ion pair and stay refused.
+    """
+    text = str(smiles or "").strip()
+    core = text.split(" |", 1)[0]
+    if "." not in core or Chem is None:
+        return text
+    from mechanistic_agent.species_identity import contains as _species_contains
+
+    scored: List[Tuple[int, int, str]] = []
+    any_charged = False
+    for part in core.split("."):
+        try:
+            mol = Chem.MolFromSmiles(part)
+        except Exception:
+            mol = None
+        if mol is None:
+            return text
+        any_charged = any_charged or any(atom.GetFormalCharge() for atom in mol.GetAtoms())
+        heavy = sum(1 for atom in mol.GetAtoms() if atom.GetAtomicNum() > 1)
+        is_new = 0 if (current_state and _species_contains(list(current_state), part)) else 1
+        scored.append((is_new, heavy, part))
+    if not any_charged:
+        return text
+    scored.sort(key=lambda row: (row[0], row[1]), reverse=True)
+    return scored[0][2]
 
 
 def _validate_reaction_smirks_payload_python(reaction_smirks: Any) -> Tuple[bool, Optional[Dict[str, str]]]:
@@ -6402,6 +6448,10 @@ def propose_intermediates(
                     intermediate_diag.get("code") if isinstance(intermediate_diag, dict) else "smiles_parse"
                 )
                 return False, "intermediate_smiles_invalid"
+            focal_intermediate = _focal_fragment_of_ion_pair(canonical_intermediate, list(current_state or []))
+            if focal_intermediate != canonical_intermediate:
+                item["intermediate_ion_pair"] = canonical_intermediate
+                canonical_intermediate = focal_intermediate
             is_degenerate, degenerate_reason = _is_degenerate_intermediate_smiles(canonical_intermediate)
             if is_degenerate:
                 item["chemistry_error_code"] = degenerate_reason
@@ -7103,15 +7153,24 @@ def predict_mechanistic_step(
             deduped.append(token)
         return deduped
 
+    def _intermediate_missing(state: List[str]) -> bool:
+        # Compare on the species key, not the string: the canonical form of a
+        # radical carries a CXSMILES ``|^1:n|`` tag the model's state does not,
+        # and a radical step is not deduped below, so a string test appended a
+        # second copy and broke atom balance.
+        if not predicted_intermediate or predicted_intermediate in state:
+            return False
+        from mechanistic_agent.species_identity import contains as _species_contains
+
+        return not _species_contains(state, str(predicted_intermediate))
+
     resulting: List[str]
     if resulting_state is None:
         resulting = list(current_state)
-        if predicted_intermediate and predicted_intermediate not in resulting:
-            resulting.append(predicted_intermediate)
     else:
         resulting = [str(item) for item in resulting_state]
-        if predicted_intermediate and predicted_intermediate not in resulting:
-            resulting.append(predicted_intermediate)
+    if _intermediate_missing(resulting):
+        resulting.append(predicted_intermediate)
     resulting_state = resulting if radical_step else _dedupe_species(resulting)
 
     visited: set[str] = set(previous_intermediates or [])

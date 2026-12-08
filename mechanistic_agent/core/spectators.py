@@ -13,7 +13,10 @@ when that is unambiguous: every SMIRKS reactant is in the current state, every
 SMIRKS product is in the stated resulting state, and adding back exactly the
 dropped spectators makes the step balanced under the atom-balance validator's
 policy (every element including hydrogens, plus net charge). It only ever adds
-species that are already in the current state.
+species the step is known to leave behind: an untouched current-state species,
+or a further copy of a SMIRKS product. Species are compared as fragment
+multisets (``mechanistic_agent.species_identity``), so a salt and its free ions
+match and copies are counted.
 """
 from __future__ import annotations
 
@@ -59,13 +62,14 @@ def step_composition(species: Iterable[str]) -> Optional[Counter]:
 
 
 def _canonical_multiset(species: Iterable[str]) -> Optional[Counter]:
-    counts: Counter = Counter()
-    for item in species:
-        canonical = canonical_species(item)
-        if canonical is None:
-            return None
-        counts[canonical] += 1
-    return counts
+    """Fragment-level multiset (``species_identity.fragments``).
+
+    A salt counts as its ions, so a SMIRKS that uses free ``[BH4-]`` matches a
+    state that holds ``[BH4-].[Li+]``, and two copies of a species stay two.
+    """
+    from mechanistic_agent.species_identity import fragments
+
+    return fragments(species)
 
 
 def _smirks_sides(reaction_smirks: str) -> Optional[tuple[List[str], List[str]]]:
@@ -141,14 +145,21 @@ def carry_spectators(
     if current_counts is None or before is None or before == current_counts:
         return None
 
+    from mechanistic_agent.species_identity import fragment_keys
+
+    # Prefer the current-state spelling: carry a whole species when every one
+    # of its fragments is missing. Whatever is left is carried fragment by
+    # fragment: a counter-ion whose partner reacted, or a second copy of a
+    # SMIRKS product that the step tool collapsed into one the state already
+    # held.
     carried: List[str] = []
     for item in current_state:
-        canonical = canonical_species(item)
-        if canonical and dropped.get(canonical, 0) > 0:
+        keys = Counter(fragment_keys(str(item)) or [])
+        if keys and all(dropped.get(key, 0) >= amount for key, amount in keys.items()):
             carried.append(str(item))
-            dropped[canonical] -= 1
-    if any(count > 0 for count in dropped.values()):
-        return None
+            dropped.subtract(keys)
+    for key in sorted(dropped):
+        carried.extend([key] * max(0, int(dropped[key])))
     repaired = list(resulting_state) + carried
     if step_composition(repaired) != current_counts:
         return None
