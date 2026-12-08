@@ -5865,6 +5865,9 @@ def propose_intermediates(
     rejection_notes = [
         str(note).strip() for note in (raw_rejection_notes or []) if isinstance(note, str) and str(note).strip()
     ][:6] if isinstance(raw_rejection_notes, list) else []
+    # Set by the coordinator when an unattended run abandoned a path and came back
+    # to this state (second path): one paragraph, shown until this step is accepted.
+    path_restart_note = str(guidance_payload.pop("path_restart_note", "") or "").strip()[:1200]
     rejection_notes_text = ""
     if rejection_notes:
         rejection_notes_text = (
@@ -5938,6 +5941,8 @@ def propose_intermediates(
             "target_atom, electrons=1. Use rad:a>b or et:a>b; add :e1 to bond fishhook notation.\n\n"
         )
 
+    if path_restart_note:
+        human_prompt += path_restart_note + "\n\n"
     if rejection_notes_text:
         human_prompt += rejection_notes_text + "\n\n"
 
@@ -6092,6 +6097,8 @@ def propose_intermediates(
                 )
             if smiles_error:
                 delta_lines.append(f"SMILES VALIDATION ERRORS from the prior attempt:\n{smiles_error}")
+            if path_restart_note:
+                delta_lines.append(path_restart_note)
             if rejection_notes_text:
                 delta_lines.append(rejection_notes_text)
             if final_products_present:

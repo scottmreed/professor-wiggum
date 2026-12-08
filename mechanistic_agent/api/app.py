@@ -1412,6 +1412,7 @@ def create_app(
         ralph: Dict[str, Any] | None = None,
         dry_run: bool = False,
         hide_products: bool = False,
+        unattended: bool = False,
     ) -> tuple[str, Dict[str, Any], Dict[str, str]]:
         public_thinking = _resolve_public_thinking_level(thinking_level)
         model_plan = select_step_models(
@@ -1507,6 +1508,7 @@ def create_app(
                 "example_id": example_id,
                 "dry_run": dry_run,
                 "hide_products": bool(hide_products),
+                **({"unattended": True} if unattended else {}),
             },
         )
         prompt_ids_by_step = registry.bind_run_prompts(
@@ -1848,6 +1850,7 @@ def create_app(
             ralph=payload.ralph.model_dump() if payload.ralph is not None else None,
             dry_run=payload.dry_run,
             hide_products=payload.hide_products,
+            unattended=payload.unattended,
         )
         return CreateRunResponse(
             run_id=run_id,

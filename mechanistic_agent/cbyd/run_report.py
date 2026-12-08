@@ -123,7 +123,13 @@ def internal_checks(summary: Mapping[str, Any], snapshot: Optional[Mapping[str, 
             )
         else:
             checks["audit_grade"] = "missing"
-        kinds = Counter(str(p.get("acceptance_kind") or "validated") for p in _events(snapshot, "mechanism_step_accepted"))
+        from mechanistic_agent.core.mechanism_audit import chosen_path_from_events
+
+        # The path the run ended on, not steps a backtrack or restart dropped.
+        kinds = Counter(
+            str(p.get("acceptance_kind") or "validated")
+            for p in chosen_path_from_events(list(snapshot.get("events") or []))
+        )
         checks["acceptance_kinds"] = dict(kinds)
     return checks
 

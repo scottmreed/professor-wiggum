@@ -670,12 +670,19 @@ def _efficiency_findings(
 
 def chosen_path_from_events(events: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
     """The final accepted path: the last acceptance per step index, dropping steps
-    abandoned by a later backtrack (an acceptance at step k discards steps > k)."""
+    abandoned by a later backtrack (an acceptance at step k discards steps > k) or
+    by a path restart (``path_restarted`` from step k discards steps > k). A path
+    kept over a later one is written to the log again, so it needs no special case."""
     path: Dict[int, Dict[str, Any]] = {}
     for event in sorted(events, key=lambda e: int(e.get("seq") or 0)):
-        if str(event.get("event_type") or "") != "mechanism_step_accepted":
-            continue
+        kind = str(event.get("event_type") or "")
         payload = event.get("payload") if isinstance(event.get("payload"), Mapping) else {}
+        if kind == "path_restarted":
+            for later in [k for k in path if k > int(payload.get("from_step") or 0)]:
+                del path[later]
+            continue
+        if kind != "mechanism_step_accepted":
+            continue
         index = int(payload.get("step_index") or 0)
         for later in [k for k in path if k > index]:
             del path[later]

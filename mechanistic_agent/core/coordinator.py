@@ -8,8 +8,8 @@ import re
 import sys
 import threading
 import time
-from dataclasses import asdict
-from typing import Any, Dict, List, Optional, Tuple
+from dataclasses import asdict, dataclass, field
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from mechanistic_agent.model_registry import get_default_model
 from mechanistic_agent.smiles_utils import canonicalize_if_valid, strip_atom_mapping_list
@@ -90,6 +90,32 @@ from .types import (
 )
 from .validators import ALL_VALIDATOR_IDS, validate_mechanism_step_output
 from .step_feedback import retry_feedback_for_validation, validation_signature
+
+
+@dataclass
+class _LoopContext:
+    """Per-loop budgets and notes that a backtrack or a path restart resets."""
+
+    reproposals_by_step: Dict[int, int]
+    reproposal_hints: Dict[int, Dict[str, Any]]
+    prevalidation_signatures: Dict[int, frozenset]
+    # The state the loop started from: where a path restart returns to.
+    entry: Dict[str, Any]
+    restart_notes: Dict[int, str] = field(default_factory=dict)
+    reset_clock: bool = False
+    completed: bool = False
+
+    def forget_after(self, step_index: int) -> None:
+        """Drop the budgets, hints and notes of every step after ``step_index``
+        accepted steps, so the next attempt at those steps starts fresh."""
+        for table in (
+            self.reproposals_by_step,
+            self.reproposal_hints,
+            self.prevalidation_signatures,
+            self.restart_notes,
+        ):
+            for key in [k for k in table if k > step_index]:
+                del table[key]
 
 
 class _RunPaused(Exception):
@@ -254,6 +280,13 @@ class RunCoordinator:
             reproposal_on_retry_exhausted=self._coerce_bool(
                 config.get("reproposal_on_retry_exhausted", True),
                 True,
+            ),
+            unattended=self._coerce_bool(config.get("unattended", False), False),
+            max_path_restarts=max(0, self._coerce_int(config.get("max_path_restarts", 1), 1)),
+            max_total_runtime_seconds=(
+                self._coerce_float(config.get("max_total_runtime_seconds"), 0.0) or None
+                if config.get("max_total_runtime_seconds") is not None
+                else None
             ),
             spectator_carry_enabled=self._coerce_bool(config.get("spectator_carry_enabled", True), True),
             candidate_rescue_enabled=self._coerce_bool(config.get("candidate_rescue_enabled", True), True),
@@ -1683,6 +1716,7 @@ class RunCoordinator:
             "repeat_failure_signature_limit",
             "reproposal_on_retry_exhausted",
             "spectator_carry_enabled",
+            "max_path_restarts",
         }
     )
 
@@ -4735,15 +4769,14 @@ class RunCoordinator:
                 })
         return steps
 
-    def _backtrack(self, state: RunState) -> bool:
-        """Revert to the most recent branch point with untried alternatives.
+    def _take_alternative(self, state: RunState) -> Optional[int]:
+        """Revert to the most recent branch point with an untried alternative.
 
-        Records the current failed path into ``state.failed_paths`` for UI
-        display, then reverts ``current_state``, ``previous_intermediates``,
-        and ``step_index`` to the branch point snapshot.  The next alternative
-        candidate is applied so the loop can continue with a clean slate.
-
-        Returns ``True`` if backtracking succeeded, ``False`` if no options remain.
+        Records the current failed path for the UI, reverts ``current_state``,
+        ``previous_intermediates`` and ``step_index`` to the branch point snapshot
+        (a clean slate), and queues the alternative in
+        ``state.pending_resume_candidate`` with its note in ``pending_resume_meta``.
+        Returns the branch step index, or ``None`` when no alternative remains.
         """
         for i in range(len(state.branch_points) - 1, -1, -1):
             bp = state.branch_points[i]
@@ -4785,6 +4818,9 @@ class RunCoordinator:
                 bp.exhausted = True
 
             # CLEAN SLATE: revert state to the snapshot at this branch point
+            dead_end_step = max(
+                [bp.step_index + 1, state.step_index + 1, *[int(s.get("attempt") or 0) for s in failed_steps]]
+            )
             state.current_state = list(bp.current_state)
             state.previous_intermediates = list(bp.previous_intermediates)
             state.step_index = bp.step_index
@@ -4800,52 +4836,405 @@ class RunCoordinator:
             # Update the chosen candidate at this branch point
             bp.chosen_candidate = next_alt
 
-            # Apply the alternative candidate
-            dead_end_step = max([bp.step_index + 1, *[int(s.get("attempt") or 0) for s in failed_steps]])
-            self._apply_candidate(
-                state,
-                next_alt,
-                resume_state_kind="backtrack",
-                backtrack_note=(
+            state.pending_resume_candidate = next_alt
+            state.pending_resume_meta = {
+                "note": (
                     f"Backtracked: the path through your rank {chosen_rank} candidate for step "
                     f"{bp.step_index + 1} dead-ended at step {dead_end_step} (validation retries exhausted)."
                 ),
-            )
+                "remaining_alternatives": len(bp.alternatives),
+                "failed_path_steps": len(failed_steps),
+            }
+            return bp.step_index
 
+        return None
+
+    def _apply_taken_alternative(self, state: RunState) -> BranchCandidate:
+        """Apply the alternative queued by ``_take_alternative``.
+
+        The ``backtrack`` event goes out before the acceptance so that readers
+        drop the dead-end steps first and then see the alternative accepted."""
+        next_alt = state.pending_resume_candidate
+        meta = dict(state.pending_resume_meta or {})
+        state.pending_resume_candidate = None
+        state.pending_resume_meta = None
+        assert next_alt is not None
+        reverted_to = state.step_index
+        self.store.append_event(
+            state.run_id,
+            "backtrack",
+            {
+                "reverted_to_step": reverted_to,
+                "alternative_rank": next_alt.rank,
+                "candidate_id": next_alt.candidate_id,
+                "intermediate": next_alt.intermediate_smiles,
+                "remaining_alternatives": int(meta.get("remaining_alternatives") or 0),
+            },
+        )
+        self._apply_candidate(
+            state,
+            next_alt,
+            resume_state_kind="backtrack",
+            backtrack_note=meta.get("note"),
+        )
+        self._trace(
+            state,
+            (
+                f"BACKTRACK reverted_to_step={reverted_to} "
+                f"alt_rank={next_alt.rank} "
+                f"intermediate={self._short_text(next_alt.intermediate_smiles, 64) or 'n/a'} "
+                f"remaining_alternatives={int(meta.get('remaining_alternatives') or 0)}"
+            ),
+            step_name="mechanism_synthesis",
+            attempt=reverted_to + 1,
+            retry_index=0,
+        )
+        _scratchpad_backtrack(
+            self._scratchpad_root(),
+            state.run_id,
+            reverted_to_step=reverted_to,
+            alternative_rank=next_alt.rank,
+            failed_path_steps=int(meta.get("failed_path_steps") or 0),
+            failure_reason="validation_retry_exhausted",
+        )
+        return next_alt
+
+    def _backtrack(self, state: RunState) -> bool:
+        """Revert to the most recent branch point with untried alternatives and
+        apply the next one. Returns ``False`` if no options remain."""
+        if self._take_alternative(state) is None:
+            return False
+        self._apply_taken_alternative(state)
+        return True
+
+    # ------------------------------------------------------------------
+    # Second path (RunConfig.unattended): nobody resumes a paused eval, bridge or
+    # embedded run, so a dead end takes a stored alternative, then restarts the
+    # path from the start of the loop, and at the end keeps the better path.
+    # ------------------------------------------------------------------
+
+    _GRADE_ORDER = {"exact": 3, "reconciled": 2, "approximate": 1}
+
+    def _all_events(self, run_id: str) -> List[Dict[str, Any]]:
+        events: List[Dict[str, Any]] = []
+        after_seq = 0
+        while True:
+            batch = self.store.list_events(run_id, after_seq=after_seq, limit=500)
+            events.extend(batch)
+            if len(batch) < 500:
+                break
+            after_seq = int(batch[-1].get("seq") or after_seq)
+        return events
+
+    def _path_record(self, state: RunState, *, completed: bool) -> Dict[str, Any]:
+        """The path the run is on now: its accepted-step payloads and audit summary."""
+        from mechanistic_agent.core.mechanism_audit import (
+            audit_mechanism,
+            chosen_path_from_events,
+            step_for_audit,
+        )
+
+        payloads = chosen_path_from_events(self._all_events(state.run_id))
+        audit: Dict[str, Any] = {}
+        if payloads:
+            try:
+                audit = audit_mechanism(
+                    starting=[str(item) for item in state.run_input.starting_materials or []],
+                    targets=[str(item) for item in state.run_input.products or []],
+                    steps=[step_for_audit(p) for p in payloads],
+                    reagent_pool=self._balance_reagent_pool(state),
+                    declared_catalysts=list(state.run_input.catalysts or []),
+                    path_complete=completed,
+                )
+            except Exception:  # noqa: BLE001 - a comparison aid must never break the run
+                audit = {}
+        return {
+            "payloads": payloads,
+            "completed": bool(completed),
+            "grade": str(audit.get("grade") or ""),
+            "balanced": bool(audit.get("balanced")),
+            "net_left": audit.get("net_left") or {},
+            "net_right": audit.get("net_right") or {},
+            "flagged": sum(1 for p in payloads if p.get("balance_flag")),
+            "steps": len(payloads),
+            "current_state": list(state.current_state),
+            "previous_intermediates": list(state.previous_intermediates),
+            "step_index": int(state.step_index),
+        }
+
+    @classmethod
+    def _path_rank(cls, record: Mapping[str, Any]) -> Tuple[int, int, int, int]:
+        """Higher is better. A finished path beats an unfinished one; finished
+        paths compare by audit grade, then fewer flagged steps, then fewer steps;
+        unfinished ones by how far they got, then fewer flagged steps."""
+        flagged = int(record.get("flagged") or 0)
+        steps = int(record.get("steps") or 0)
+        if record.get("completed"):
+            return (1, cls._GRADE_ORDER.get(str(record.get("grade") or ""), 0), -flagged, -steps)
+        return (0, steps, -flagged, 0)
+
+    @staticmethod
+    def _path_summary(record: Mapping[str, Any]) -> Dict[str, Any]:
+        return {
+            "completed": bool(record.get("completed")),
+            "grade": record.get("grade") or None,
+            "balanced": bool(record.get("balanced")),
+            "steps": int(record.get("steps") or 0),
+            "flagged": int(record.get("flagged") or 0),
+        }
+
+    @staticmethod
+    def _restart_note(
+        record: Mapping[str, Any], *, reason: str, fork_step: int, dead_end_step: int, failed_checks: Sequence[str]
+    ) -> str:
+        payloads = list(record.get("payloads") or [])
+        first = next((p for p in payloads if int(p.get("step_index") or 0) == fork_step + 1), {})
+        first_step = str(first.get("reaction_smirks") or first.get("predicted_intermediate") or "").split(" |", 1)[0]
+        if reason == "poor_audit":
+
+            def _side(counts: Any) -> str:
+                items = dict(counts or {})
+                return ", ".join(f"{n} x {s}" if int(n) > 1 else str(s) for s, n in sorted(items.items())) or "nothing"
+
+            problem = (
+                f"it finished after {int(record.get('steps') or 0)} steps, but its overall equation does not "
+                f"balance (unaccounted on the reactant side: {_side(record.get('net_left'))}; on the product "
+                f"side: {_side(record.get('net_right'))})"
+            )
+        else:
+            checks = ", ".join(str(c) for c in failed_checks if str(c).strip())
+            problem = (
+                f"after {max(0, dead_end_step - 1 - fork_step)} accepted steps, no step {dead_end_step} passed "
+                f"the checks" + (f" (failed: {checks})" if checks else "")
+            )
+        note = f"NEW ATTEMPT - the previous path from this state was abandoned: {problem}."
+        if first_step:
+            note += f" That path began with: {first_step[:300]}."
+        note += (
+            " You are back at the state shown above. Reconsider the route as a whole and, where another "
+            f"step {fork_step + 1} is chemically reasonable, start differently."
+        )
+        return note
+
+    def _restart_path(
+        self,
+        state: RunState,
+        ctx: "_LoopContext",
+        *,
+        reason: str,
+        failed_checks: Sequence[str] = (),
+        record: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """Abandon the current path and return to the state the loop started from."""
+        entry = ctx.entry
+        fork_step = int(entry["step_index"])
+        dead_end_step = state.step_index + 1
+        if record is None:
+            record = self._path_record(state, completed=False)
+        if state.best_path is None or self._path_rank(record) > self._path_rank(state.best_path):
+            state.best_path = record
+        steps_abandoned = max(0, state.step_index - fork_step)
+        first = next(
+            (p for p in record["payloads"] if int(p.get("step_index") or 0) == fork_step + 1), {}
+        )
+        failed_steps = self._collect_failed_path_steps(state, fork_step)
+        first_rank = int(first.get("candidate_rank") or -1)
+        state.failed_paths.append(FailedPath(
+            branch_step_index=fork_step,
+            candidate_rank=first_rank,
+            steps_taken=failed_steps,
+            failure_reason=f"path_restart:{reason}",
+        ))
+        self.store.append_event(
+            state.run_id,
+            "failed_path_recorded",
+            {
+                "branch_step_index": fork_step,
+                "candidate_rank": first_rank,
+                "candidate_id": first.get("candidate_id"),
+                "steps_in_path": steps_abandoned,
+                "reason": f"path_restart:{reason}",
+            },
+        )
+
+        state.current_state = list(entry["current_state"])
+        state.previous_intermediates = list(entry["previous_intermediates"])
+        state.step_index = fork_step
+        state.declared_complete = False
+        state.pending_resume_candidate = None
+        state.pending_resume_meta = None
+        if entry.get("template_guidance") is not None:
+            state.template_guidance_state = TemplateGuidanceState.from_dict(entry["template_guidance"])
+            self._emit_template_guidance_state(state)
+        state.branch_points = [bp for bp in state.branch_points if bp.step_index < fork_step]
+        if isinstance(state.conversation_thread, ConversationThread):
+            dropped = state.conversation_thread.fork_to_step(fork_step)
             self.store.append_event(
                 state.run_id,
-                "backtrack",
-                {
-                    "reverted_to_step": bp.step_index,
-                    "alternative_rank": next_alt.rank,
-                    "candidate_id": next_alt.candidate_id,
-                    "intermediate": next_alt.intermediate_smiles,
-                    "remaining_alternatives": len(bp.alternatives),
-                },
+                "thread_forked",
+                {"to_step": fork_step, "dropped_turns": dropped, "reason": "path_restart"},
+                step_name="mechanism_step_proposal",
             )
-            self._trace(
-                state,
-                (
-                    f"BACKTRACK reverted_to_step={bp.step_index} "
-                    f"alt_rank={next_alt.rank} "
-                    f"intermediate={self._short_text(next_alt.intermediate_smiles, 64) or 'n/a'} "
-                    f"remaining_alternatives={len(bp.alternatives)}"
-                ),
-                step_name="mechanism_synthesis",
-                attempt=bp.step_index + 1,
-                retry_index=0,
-            )
-            _scratchpad_backtrack(
-                self._scratchpad_root(),
-                state.run_id,
-                reverted_to_step=bp.step_index,
-                alternative_rank=next_alt.rank,
-                failed_path_steps=len(failed_steps),
-                failure_reason="validation_retry_exhausted",
-            )
-            return True
 
-        return False
+        state.path_restarts += 1
+        ctx.forget_after(fork_step)
+        note = self._restart_note(
+            record, reason=reason, fork_step=fork_step, dead_end_step=dead_end_step, failed_checks=failed_checks
+        )
+        ctx.restart_notes[fork_step + 1] = note
+        ctx.reset_clock = True
+        self.store.append_event(
+            state.run_id,
+            "path_restarted",
+            {
+                "from_step": fork_step,
+                "reason": reason,
+                "restart_count": state.path_restarts,
+                "max_path_restarts": int(state.run_config.max_path_restarts),
+                "dead_end_step": dead_end_step,
+                "steps_abandoned": steps_abandoned,
+                "failed_checks": [str(c) for c in failed_checks],
+                "abandoned_path": self._path_summary(record),
+                "note": note,
+            },
+            step_name="mechanism_synthesis",
+        )
+        self._trace(
+            state,
+            f"PATH_RESTART from_step={fork_step} reason={reason} restart={state.path_restarts} "
+            f"abandoned_steps={steps_abandoned}",
+            step_name="mechanism_synthesis",
+            attempt=fork_step + 1,
+            retry_index=0,
+        )
+
+    def _second_path_enabled(self, state: RunState) -> bool:
+        return bool(getattr(state.run_config, "unattended", False)) and state.mode == "unverified"
+
+    def _second_path(
+        self,
+        state: RunState,
+        ctx: "_LoopContext",
+        *,
+        reason: str,
+        failed_checks: Sequence[str] = (),
+    ) -> str:
+        """What an unattended run does at a dead end, before it fails or pauses.
+
+        ``"continue"``: a stored alternative was queued or the path was restarted,
+        and the loop goes on. ``"finish"``: no attempt is left and an earlier path
+        that had finished was restored as the run's result. ``""``: nothing more to
+        try (an earlier unfinished path that got further has been restored as the
+        result); the caller ends the run as it did before."""
+        if not self._second_path_enabled(state) or state.stop_requested:
+            return ""
+        try:
+            fork = self._take_alternative(state)
+            if fork is not None:
+                ctx.forget_after(fork)
+                return "continue"
+            if (
+                state.path_restarts < max(0, int(state.run_config.max_path_restarts))
+                and state.step_index > int(ctx.entry["step_index"])
+            ):
+                self._restart_path(state, ctx, reason=reason, failed_checks=failed_checks)
+                return "continue"
+            return "finish" if self._settle_paths(state, completed=False) == "finish" else ""
+        except Exception as exc:  # noqa: BLE001 - never worse than the old dead end
+            self.store.append_event(
+                state.run_id,
+                "second_path_error",
+                {"reason": reason, "error": f"{type(exc).__name__}: {exc}", "step_index": state.step_index + 1},
+                step_name="mechanism_synthesis",
+            )
+            return ""
+
+    def _restart_on_poor_audit(self, state: RunState, ctx: "_LoopContext") -> bool:
+        """A path the model declared finished whose overall equation does not balance
+        (products hidden, so nothing else tells a wrong route from a right one) gets
+        one restart; the better of the two paths is kept at the end."""
+        if not (self._second_path_enabled(state) and state.run_config.hide_products):
+            return False
+        if state.path_restarts >= max(0, int(state.run_config.max_path_restarts)):
+            return False
+        if state.step_index <= int(ctx.entry["step_index"]):
+            return False
+        try:
+            record = self._path_record(state, completed=True)
+            if record["grade"] != "approximate" or record["balanced"]:
+                return False
+            self._restart_path(state, ctx, reason="poor_audit", record=record)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            self.store.append_event(
+                state.run_id,
+                "second_path_error",
+                {"reason": "poor_audit", "error": f"{type(exc).__name__}: {exc}", "step_index": state.step_index},
+                step_name="mechanism_synthesis",
+            )
+            return False
+
+    def _settle_paths(self, state: RunState, *, completed: bool) -> str:
+        """Keep the better of the current path and the best earlier one.
+
+        When the earlier path wins, its accepted steps are written to the log again
+        (``restored: true``) so that every reader of the log (audit, scoring,
+        observatory) sees it as the final path, and the run state is put back on
+        it. Returns ``"finish"`` when a finished earlier path was restored,
+        ``"restored"`` for an unfinished one, ``""`` when the current path stays."""
+        best = state.best_path
+        if not best:
+            return ""
+        state.best_path = None
+        current = self._path_record(state, completed=completed)
+        keep_earlier = self._path_rank(best) > self._path_rank(current)
+        self.store.append_event(
+            state.run_id,
+            "path_selected",
+            {
+                "kept": "earlier" if keep_earlier else "latest",
+                "earlier": self._path_summary(best),
+                "latest": self._path_summary(current),
+            },
+            step_name="mechanism_synthesis",
+        )
+        if not keep_earlier:
+            return ""
+        latest_first = next(iter(current["payloads"]), {})
+        self.store.append_event(
+            state.run_id,
+            "failed_path_recorded",
+            {
+                "branch_step_index": 0,
+                "candidate_rank": int(latest_first.get("candidate_rank") or -1),
+                "candidate_id": latest_first.get("candidate_id"),
+                "steps_in_path": int(current["steps"]),
+                "reason": "path_not_selected",
+            },
+        )
+        # A re-acceptance at step k drops every later step, so writing the earlier
+        # path's steps in order leaves exactly that path. With no steps to write
+        # there is nothing to restore.
+        for payload in best["payloads"]:
+            self.store.append_event(
+                state.run_id,
+                "mechanism_step_accepted",
+                {**payload, "restored": True},
+                step_name="mechanism_synthesis",
+            )
+        state.current_state = list(best["current_state"])
+        state.previous_intermediates = list(best["previous_intermediates"])
+        state.step_index = int(best["step_index"])
+        if best["completed"]:
+            state.declared_complete = True
+            self.store.append_event(
+                state.run_id,
+                "mechanism_declared_complete",
+                {"step_index": state.step_index, "restored": True},
+                step_name="completion_check",
+            )
+            return "finish"
+        return "restored"
 
     def _peek_next_alternative(
         self, state: RunState
@@ -5761,10 +6150,40 @@ class RunCoordinator:
         # round (after the model was told why) ends the reproposals early.
         prevalidation_signatures: Dict[int, frozenset] = {}
         self._configure_loop_state_mapping(state, harness)
+        # Second path (unattended runs): where a restart returns to, and the
+        # tables it resets. Each path gets max_runtime_seconds; the run as a
+        # whole is bounded by max_total_runtime_seconds (default: twice that).
+        ctx = _LoopContext(
+            reproposals_by_step=reproposals_by_step,
+            reproposal_hints=reproposal_hints,
+            prevalidation_signatures=prevalidation_signatures,
+            entry={
+                "current_state": list(state.current_state),
+                "previous_intermediates": list(state.previous_intermediates),
+                "step_index": int(state.step_index),
+                "template_guidance": (
+                    state.template_guidance_state.as_dict()
+                    if state.template_guidance_state is not None
+                    else None
+                ),
+            },
+        )
+        total_start = start
+        max_total_runtime = float(
+            state.run_config.max_total_runtime_seconds
+            or 2.0 * float(state.run_config.max_runtime_seconds)
+        )
 
         while state.step_index < max_steps:
             if stop_event.is_set() or state.stop_requested:
                 break
+            if ctx.reset_clock:
+                start = time.monotonic()
+                ctx.reset_clock = False
+            # Set by this iteration's proposal only: an alternative applied from a
+            # branch point carries no declaration of its own (and the name was
+            # unbound when a resumed run applied one on its first iteration).
+            declared_final = False
 
             self.store.append_event(
                 state.run_id,
@@ -5773,19 +6192,28 @@ class RunCoordinator:
             )
 
             elapsed = time.monotonic() - start
-            if elapsed > state.run_config.max_runtime_seconds:
+            total_elapsed = time.monotonic() - total_start
+            if elapsed > state.run_config.max_runtime_seconds or total_elapsed > max_total_runtime:
                 self.store.append_event(
                     state.run_id,
                     "runtime_limit",
                     {
                         "max_runtime_seconds": state.run_config.max_runtime_seconds,
                         "elapsed_seconds": elapsed,
+                        **(
+                            {"max_total_runtime_seconds": max_total_runtime, "total_elapsed_seconds": total_elapsed}
+                            if state.path_restarts
+                            else {}
+                        ),
                     },
                 )
                 break
 
+            if state.pending_resume_candidate is not None and state.pending_resume_meta is not None:
+                # --- Second path: the alternative the coordinator took itself ---
+                chosen = self._apply_taken_alternative(state)
             # --- Resume path: apply the stored alternative from a last_chance pause ---
-            if state.pending_resume_candidate is not None:
+            elif state.pending_resume_candidate is not None:
                 chosen = state.pending_resume_candidate
                 state.pending_resume_candidate = None
                 self.store.append_event(
@@ -5804,6 +6232,9 @@ class RunCoordinator:
             else:
                 # --- Step A: Propose mechanism step candidates (topology-aware) ---
                 proposal_hints = dict(reproposal_hints.get(state.step_index + 1) or {})
+                restart_note = ctx.restart_notes.get(state.step_index + 1)
+                if restart_note:
+                    proposal_hints["path_restart_note"] = restart_note
                 if self._adaptive_enabled(state) and self._adaptive_state(state).get("mode") == "low_risk":
                     proposal_hints.update(
                         {
@@ -5830,6 +6261,12 @@ class RunCoordinator:
                         },
                         step_name="mechanism_step_proposal",
                     )
+                    # A provider error on a second path must not cost the run a
+                    # path that had already finished.
+                    if state.best_path is not None and state.best_path.get("completed"):
+                        if self._settle_paths(state, completed=False) == "finish":
+                            ctx.completed = True
+                            break
                     self.store.set_run_status(state.run_id, "failed")
                     self.store.append_event(
                         state.run_id,
@@ -5883,6 +6320,9 @@ class RunCoordinator:
                     and str(proposal_output.get("step_classification") or "") == "final_step"
                 )
                 if declared_final and not candidates and state.step_index > 0:
+                    if self._restart_on_poor_audit(state, ctx):
+                        continue
+                    ctx.completed = True
                     state.declared_complete = True
                     self.store.append_event(
                         state.run_id,
@@ -6193,6 +6633,12 @@ class RunCoordinator:
                                 },
                                 step_name="mechanism_step_proposal",
                             )
+                            second = self._second_path(state, ctx, reason="proposal_incomplete_loop")
+                            if second == "continue":
+                                continue
+                            if second == "finish":
+                                ctx.completed = True
+                                break
                             self.store.set_run_status(state.run_id, "failed")
                             self.store.append_event(
                                 state.run_id,
@@ -6256,6 +6702,12 @@ class RunCoordinator:
                                 },
                                 step_name="mechanism_step_proposal",
                             )
+                            second = self._second_path(state, ctx, reason="proposal_all_candidates_rejected")
+                            if second == "continue":
+                                continue
+                            if second == "finish":
+                                ctx.completed = True
+                                break
                             self.store.set_run_status(state.run_id, "failed")
                             self.store.append_event(
                                 state.run_id,
@@ -6303,6 +6755,12 @@ class RunCoordinator:
                                 },
                                 step_name="mechanism_step_proposal",
                             )
+                            second = self._second_path(state, ctx, reason="proposal_invalid_valence_loop")
+                            if second == "continue":
+                                continue
+                            if second == "finish":
+                                ctx.completed = True
+                                break
                             self.store.set_run_status(state.run_id, "failed")
                             self.store.append_event(
                                 state.run_id,
@@ -6350,6 +6808,12 @@ class RunCoordinator:
                                 },
                                 step_name="mechanism_step_proposal",
                             )
+                            second = self._second_path(state, ctx, reason="proposal_invalid_smiles_loop")
+                            if second == "continue":
+                                continue
+                            if second == "finish":
+                                ctx.completed = True
+                                break
                             self.store.set_run_status(state.run_id, "failed")
                             self.store.append_event(
                                 state.run_id,
@@ -6404,6 +6868,12 @@ class RunCoordinator:
                                 },
                                 step_name="mechanism_step_proposal",
                             )
+                            second = self._second_path(state, ctx, reason="proposal_incomplete_loop")
+                            if second == "continue":
+                                continue
+                            if second == "finish":
+                                ctx.completed = True
+                                break
                             self.store.set_run_status(state.run_id, "failed")
                             self.store.append_event(
                                 state.run_id,
@@ -6634,6 +7104,16 @@ class RunCoordinator:
                         )
 
                     if not validated:
+                        # An unattended run takes the alternative or restarts the
+                        # path itself; nobody would resume the pause.
+                        second = self._second_path(
+                            state, ctx, reason="retry_exhausted", failed_checks=last_failed_checks
+                        )
+                        if second == "continue":
+                            continue
+                        if second == "finish":
+                            ctx.completed = True
+                            break
                         # No candidate passed — pause for user decision.
                         # If a branch point with an alternative exists, offer it as last chance.
                         alt_result = self._peek_next_alternative(state)
@@ -6673,6 +7153,7 @@ class RunCoordinator:
                 chosen = validated[0]
                 alternatives = validated[1:]
                 reproposal_hints.pop(state.step_index + 1, None)
+                ctx.restart_notes.pop(state.step_index + 1, None)
 
                 # --- Step D: Store branch point if alternatives exist ---
                 if alternatives:
@@ -6697,6 +7178,7 @@ class RunCoordinator:
                 step_name="completion_check",
             )
             if contains_target:
+                ctx.completed = True
                 self.store.append_event(
                     state.run_id,
                     "target_products_detected",
@@ -6705,6 +7187,9 @@ class RunCoordinator:
                 )
                 break
             if declared_final:
+                if self._restart_on_poor_audit(state, ctx):
+                    continue
+                ctx.completed = True
                 state.declared_complete = True
                 self.store.append_event(
                     state.run_id,
@@ -6719,6 +7204,19 @@ class RunCoordinator:
                 "loop_iteration_completed",
                 {"step_index": state.step_index},
             )
+
+        # The loop is over. When the run took more than one path, the better one
+        # becomes its result (a finished path beats one cut off by a limit).
+        if state.best_path is not None:
+            try:
+                self._settle_paths(state, completed=ctx.completed)
+            except Exception as exc:  # noqa: BLE001
+                self.store.append_event(
+                    state.run_id,
+                    "second_path_error",
+                    {"reason": "settle", "error": f"{type(exc).__name__}: {exc}"},
+                    step_name="mechanism_synthesis",
+                )
 
     # ── Post-loop phase ──────────────────────────────────────────────────
 

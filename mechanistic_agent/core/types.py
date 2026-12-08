@@ -846,6 +846,14 @@ class RunConfig:
     # same step (thread forked to the last accepted step) with one error note per
     # rejected candidate, up to max_reproposals_per_step, before pausing.
     reproposal_on_retry_exhausted: bool = True
+    # Nobody resumes a paused eval, bridge or embedded run. With unattended=True a
+    # dead end takes a stored alternative, then restarts the path from the start of
+    # the loop (up to max_path_restarts times), instead of pausing or failing at
+    # once (coordinator "second path"). Interactive runs keep the pause.
+    unattended: bool = False
+    max_path_restarts: int = 1
+    # Each path gets max_runtime_seconds; this bounds the whole run. None = twice that.
+    max_total_runtime_seconds: Optional[float] = None
     # Before validation, carry current-state species that the SMIRKS does not
     # touch and the model dropped from resulting_state, when that alone makes
     # the step heavy-atom balanced (core/spectators.py).
@@ -1102,6 +1110,13 @@ class RunState:
     branch_points: List[BranchPoint] = field(default_factory=list)
     failed_paths: List[FailedPath] = field(default_factory=list)
     pending_resume_candidate: Optional["BranchCandidate"] = None
+    # Set with pending_resume_candidate when the coordinator took the alternative
+    # itself (unattended run): the note for the model and the alternatives left.
+    pending_resume_meta: Optional[Dict[str, Any]] = None
+    # Second path (unattended runs): restarts used, and the best earlier path
+    # (accepted-step payloads plus its audit summary) kept for comparison.
+    path_restarts: int = 0
+    best_path: Optional[Dict[str, Any]] = None
     latest_step_mapping: Optional[Dict[str, Any]] = None
     reaction_type_selection: Optional[Dict[str, Any]] = None
     template_guidance_state: Optional[TemplateGuidanceState] = None

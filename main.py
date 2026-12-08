@@ -3764,6 +3764,8 @@ def _execute_harness_eval_run(
                     "runtime_trace_enabled": trace_runtime,
                     "runtime_trace_label": case_id,
                     "hide_products": hide_products,
+                    # An eval case is never resumed: a dead end backtracks or restarts.
+                    "unattended": True,
                     **(
                         {"retry_same_candidate_max": int(retry_same_candidate_max)}
                         if retry_same_candidate_max is not None
