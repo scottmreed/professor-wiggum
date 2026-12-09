@@ -220,7 +220,9 @@ def rejection_note(candidate: Dict[str, Any], attempt: Dict[str, Any], *, max_ch
         else:
             text = str(details.get("error") or details.get("message") or details.get("error_code") or "").strip()
             if text:
-                parts.append(f"{name}: {text[:120]}")
+                # The notation checks carry an instruction, not just a diagnosis.
+                limit = 260 if name in {"stereo_retained", "smirks_reactants"} else 120
+                parts.append(f"{name}: {text[:limit]}")
 
     output = attempt.get("mechanism_output") if isinstance(attempt.get("mechanism_output"), dict) else {}
     smirks = str(candidate.get("reaction_smirks") or output.get("reaction_smirks") or "")

@@ -297,6 +297,7 @@ class RunCoordinator:
             ),
             spectator_carry_enabled=self._coerce_bool(config.get("spectator_carry_enabled", True), True),
             stereo_carry_enabled=self._coerce_bool(config.get("stereo_carry_enabled", False), False),
+            notation_gate_enabled=self._coerce_bool(config.get("notation_gate_enabled", True), True),
             candidate_rescue_enabled=self._coerce_bool(config.get("candidate_rescue_enabled", True), True),
             step_mapping_enabled=self._coerce_bool(config.get("step_mapping_enabled", True), True),
             arrow_push_annotation_enabled=self._coerce_bool(
@@ -1725,6 +1726,7 @@ class RunCoordinator:
             "reproposal_on_retry_exhausted",
             "spectator_carry_enabled",
             "stereo_carry_enabled",
+            "notation_gate_enabled",
             "max_path_restarts",
             "restart_on_poor_audit",
             "max_last_resort_advances",
@@ -3892,8 +3894,13 @@ class RunCoordinator:
         enabled_validators: Optional[set[str]] = None,
         loop_start: Optional[float] = None,
         allow_rescue: bool = True,
+        notation_gate: bool = False,
     ) -> Dict[str, Any]:
         """Validate a single candidate with up to 3 retry attempts.
+
+        ``notation_gate=True`` (the first proposal round of a step) lets the
+        notation checks fail the candidate (``_notation_checks``); later rounds
+        only report them.
 
         ``allow_rescue=False`` validates the candidate without spending a
         candidate-rescue LLM call (used for lower-ranked alternates once a
@@ -4052,6 +4059,9 @@ class RunCoordinator:
                     reagent_pool=self._balance_reagent_pool(state),
                 )
                 self._restore_spare_equivalents(state, mechanism_result, enabled_validators)
+                self._notation_checks(
+                    state, candidate, mechanism_result, enforce=notation_gate, retry_index=retry_index
+                )
             except Exception as exc:
                 self.store.append_event(
                     state.run_id,
@@ -4531,6 +4541,99 @@ class RunCoordinator:
         self._carry_stereo_into_output(state, candidate, output, retry_index=retry_index)
         return carried
 
+    def _notation_checks(
+        self,
+        state: RunState,
+        candidate: Dict[str, Any],
+        mechanism_result: StepResult,
+        *,
+        enforce: bool,
+        retry_index: int = 0,
+    ) -> None:
+        """Two checks on how a step is written, after the validators have run.
+
+        * ``stereo_retained``: the result was drawn with no stereo descriptor at
+          all although the previous state defined two or more and the centres
+          are still there (and the stereo carry could not restore them).
+        * ``smirks_reactants``: the SMIRKS reacts a whole species the reaction
+          does not have: not in the current state under any spelling
+          (``smirks_state.classify_reactants``), not a protonation state of a
+          held species and not a listed reagent.
+
+        Each finding is reported as ``notation_check``. With ``enforce`` (the
+        first proposal round of a step, ``notation_gate_enabled``) it is also
+        added to the validation as a failed check, so the candidate is rejected
+        and the next proposal carries the note; a later round accepts the step
+        and keeps the report. Unverified runs only; never raises.
+        """
+        if state.mode != "unverified":
+            return
+        output = mechanism_result.output if isinstance(mechanism_result.output, dict) else None
+        validation = mechanism_result.validation
+        if not output or validation is None:
+            return
+        enforce = bool(enforce and getattr(state.run_config, "notation_gate_enabled", True))
+        findings: List[Tuple[str, Dict[str, Any]]] = []
+        try:
+            flattened = output.get("stereo_flattened")
+            if isinstance(flattened, dict):
+                lost = int((flattened.get("before") or {}).get("defined") or 0)
+                findings.append(
+                    (
+                        "stereo_retained",
+                        {
+                            **flattened,
+                            "message": (
+                                f"resulting_state drops all {lost} stereo descriptors of current_state; "
+                                "keep @/@@ and / \\ on every atom and bond this step does not change"
+                            ),
+                        },
+                    )
+                )
+            smirks = str(
+                output.get("raw_reaction_smirks") or output.get("reaction_smirks") or candidate.get("reaction_smirks") or ""
+            )
+            current = [str(x) for x in output.get("current_state") or []]
+            if smirks and current:
+                from mechanistic_agent.smirks_state import classify_reactants
+
+                placed = classify_reactants(current, smirks, pool=list(self._balance_reagent_pool(state)))
+                if placed:
+                    output["smirks_reactants"] = placed["reactants"]
+                    if placed["absent"]:
+                        shown = ", ".join(str(item)[:70] for item in placed["absent"][:2])
+                        findings.append(
+                            (
+                                "smirks_reactants",
+                                {
+                                    "absent": list(placed["absent"]),
+                                    "message": (
+                                        f"reaction_smirks reacts {shown}, which current_state does not hold; "
+                                        "write the reactants as the species in current_state (or a listed reagent)"
+                                    ),
+                                },
+                            )
+                        )
+        except Exception:  # noqa: BLE001 - a notation report must never break a step
+            return
+        for name, details in findings:
+            self.store.append_event(
+                state.run_id,
+                "notation_check",
+                {
+                    "attempt": state.step_index + 1,
+                    "retry_index": retry_index,
+                    "candidate_rank": candidate.get("rank"),
+                    "candidate_id": candidate.get("candidate_id"),
+                    "check": name,
+                    "enforced": enforce,
+                    "details": details,
+                },
+                step_name="mechanism_synthesis",
+            )
+            if enforce:
+                validation.checks.append(StepValidationCheck(name=name, passed=False, details=dict(details)))
+
     def _carry_stereo_into_output(
         self,
         state: RunState,
@@ -4599,6 +4702,11 @@ class RunCoordinator:
                     step_name="mechanism_synthesis",
                 )
             after = stereo_counts([str(x) for x in output.get("resulting_state") or []])
+            output.pop("stereo_flattened", None)
+            if before["defined"] >= 2 and after["defined"] == 0 and after["undefined"] >= 2:
+                # Every descriptor is gone while the centres are still there: the
+                # result was drawn flat (``_notation_checks`` sends it back once).
+                output["stereo_flattened"] = {"before": before, "after": after}
             if after["defined"] < before["defined"] and after["undefined"] > before["undefined"]:
                 self.store.append_event(
                     state.run_id,
@@ -6579,6 +6687,9 @@ class RunCoordinator:
                             # Once a candidate has validated, alternates are only
                             # checked for branch points: no rescue LLM calls.
                             allow_rescue=not validated,
+                            # One round per step: a model that repeats the slip
+                            # is not held back a second time.
+                            notation_gate=int(reproposals_by_step.get(state.step_index + 1, 0)) == 0,
                         )
                     except Exception as exc:
                         attempt_result = {

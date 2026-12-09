@@ -559,3 +559,62 @@ Plan, smallest first:
 6. Only then decide about the published board: re-run the October hard10 pairs on the branch, or
    find their store and re-score. Until then the board keeps its numbers, and any new record is
    published with a note that rescued steps are scored with their additions.
+
+## 13. Four updates before the stress-20 run (2026-12-08)
+
+Fourteen reruns of stopped dev100 cases finished on the branch without the second path or the
+last-resort advance firing once. What they showed instead is notation and bookkeeping: steps the
+harness accepts that the scorer cannot credit, proposals refused for a mechanical slip, and
+stereo drawn flat. Four updates followed. None changes a prompt, and the baseline arm's
+generation is untouched; the scorer changes apply to both arms.
+
+### 13.1 What was built
+
+| # | Update | Where | Effect measured offline |
+|---|---|---|---|
+| 1 | The SMIRKS and the state are compared species by species, tolerant of spelling: a species drawn flat matches the state's stereoisomer, a covalent alkali-metal bond is the ion pair. A harness step's recorded extra reagent equivalents (`excess_reagent_reconciled`, positive count) count for its balance and SMIRKS checks, and are judged as an introduced reagent. | `mechanistic_agent/smirks_state.py`, `quality_scoring.py` | dev100 harness: valid steps 315 → 329 of 343, passes 29 → 33, mean quality_v1 733.1 → 736.0, quality_v2 793 → 806; no case loses points. Baseline: valid 296 → 300 of 329, mean 702.8 → 703.2, no case loses points. |
+| 1 | Harness gate `smirks_reactants`: a SMIRKS that reacts a whole species the reaction does not have fails the candidate on the first proposal round of a step. | `Coordinator._notation_checks` | Would fire on 0 of 343 stored dev100 steps and 0 of 73 rerun steps. |
+| 2 | `repair_explicit_hydrogen_counts`: a bracket that double-counts an explicit mapped hydrogen is lowered. | `core/smirks_repair.py`, called in `tools.propose_intermediates` | Repairs 5 of the 8 proposals refused before validation in the reruns (the other three: a core-only aromatic fragment, `[HH]`, a bad `mech` block). |
+| 2 | `explicit_proton_transfer`: a folded pure proton transfer is rewritten with the hydrogen mapped and its two arrows. | same | Applies to 35 of 343 stored dev100 steps with no step turning invalid, and to 9 of 73 rerun steps, 5 of which turn valid (the Birch case). |
+| 3 | Stereo carry on in `threaded_unified`; gate `stereo_retained` for a result drawn with no stereo at all. | `harness.json`, `Coordinator._notation_checks` | The gate would fire on 3 of 343 stored dev100 steps and 1 of 73 rerun steps. |
+| 4 | The strict electron inventory counts metals and heavier main-group elements. | `core/radical_validation.py` | Baseline arrows failures 11 → 9 on dev100; reruns 15 → 13. |
+
+### 13.2 Design choices
+
+- **The gates cost at most one proposal per step.** They are enforced only while the step has
+  used no reproposal, and are a report (`notation_check`, `enforced: false`) afterwards. A model
+  that repeats the slip is accepted on the next round, so a gate cannot by itself create a dead
+  end. The 20-case run is where their real firing rate and their effect are measured.
+- **The reactant gate only fails what is unambiguous.** A reactant is `absent` only if it is a
+  whole species of two or more heavy atoms, holds no metal, and matches nothing in the state
+  under any spelling, no protonation state of a held species, and no listed reagent.
+- **Recorded equivalents are checked, not trusted.** The scorer adds them to the state only when
+  they do balance the step, keeps the path's closure on the bare states (folding them into the
+  state turned two reconciled closures approximate), and counts the reagent as an introduction
+  under `reagents_and_solvent`, as it does for a species a baseline step writes into its state.
+- **The stereo carry result of section 11.4 was a floor.** An offline replay cannot pass restored
+  stereo on to later steps, which were recorded without it. In the reruns one step that drew
+  three centres flat is fully restorable; one that drew four flat is not, and is what the gate
+  is for.
+
+### 13.3 What these do not fix
+
+- **Incomplete arrows on metal steps.** With metals counted, the strict inventory reads the
+  reruns' metal steps and still fails most of them for a real reason: a one-electron reduction
+  of an arene or iminium drawn with one arrow where the resonance shift needs more, or an atom
+  abstraction with two of its three fishhooks. Only the model can supply those arrows, which is
+  prompt territory and evidence-gated.
+- **Core-only fragments with a wrong hydrogen count** (`[CH2:10]` for an atom that has one
+  hydrogen): seven steps of one dev100 case still fail `smirks_matches_states`.
+- **Stereo at a new or reacting centre**: only the model can assign it.
+- **Salts listed twice in the CbyD blind inputs** (49 of 100 dev100 cases give a salt and also
+  its ions): an input-builder change that would alter both arms' inputs, left for a decision.
+
+### 13.4 The stress-20 set
+
+`evals/cbyd/cbyd_v1/templates/dev_A_stress20.json` in the data checkout: 20 tier-A `dev` cases
+not in dev100, chosen from the model-visible inputs only, in seven categories (metal electron
+transfer, organometallic with an acidic hydrogen, stereo-rich substrate, Pd coupling, salt or
+base alkylation, aqueous hydrolysis, tin or AIBN radical). It is a probe of these updates and of
+the second path, not the evidence gate, which still needs the full dev100 harness arm and the
+medium tier.

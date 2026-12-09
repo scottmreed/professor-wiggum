@@ -117,6 +117,10 @@ class QualityStep:
     # Reactants a harness rescue added for this step, already folded into
     # ``current_state`` (see ``steps_from_snapshot``). Empty for baseline steps.
     added_reactants: List[str] = field(default_factory=list)
+    # Whole extra equivalents of a listed reagent that the harness validator let this
+    # step draw (``excess_reagent_reconciled`` with a positive count). They are part of
+    # what the step reacted, but not of the recorded state or of the path's closure.
+    excess_reactants: List[str] = field(default_factory=list)
 
 
 # --------------------------------------------------------------------------- chemistry helpers
@@ -276,19 +280,29 @@ def _fragments_in_state(side: str, state: Sequence[str]) -> bool:
     return bool(fragments)
 
 
-def _smirks_matches_states(step: QualityStep) -> bool:
+def _smirks_matches_states(step: QualityStep, drawn_reactants: Sequence[str] = ()) -> bool:
     """The SMIRKS describes the stated step: its species are in the states (whole-species SMIRKS),
-    or each fragment of a core-only SMIRKS is a substructure of the stated species."""
+    or each fragment of a core-only SMIRKS is a substructure of the stated species.
+
+    Whole species are compared as ``smirks_state.side_in_state`` does: a species the SMIRKS
+    draws without stereo matches the state's stereoisomer, and a salt matches its ions however
+    the alkali-metal bond is drawn. ``drawn_reactants`` are extra reagent equivalents the step
+    reacted beyond its recorded state (an excess reagent), available to the reactant side."""
     sides = _smirks_sides(step.reaction_smirks)
     if sides is None:
         return False
     left, right = sides
-    current = Counter(_canon_list(step.current_state))
+    reacted = list(step.current_state) + [str(s) for s in drawn_reactants or []]
+    current = Counter(_canon_list(reacted))
     resulting = Counter(_canon_list(step.resulting_state))
     if left and right and not (Counter(left) - current) and not (Counter(right) - resulting):
         return True
     raw_left, _, raw_right = normalize_smirks(step.reaction_smirks).partition(">>")
-    return _fragments_in_state(raw_left, step.current_state) and _fragments_in_state(raw_right, step.resulting_state)
+    from mechanistic_agent.smirks_state import side_in_state
+
+    if side_in_state(raw_left, reacted) and side_in_state(raw_right, step.resulting_state):
+        return True
+    return _fragments_in_state(raw_left, reacted) and _fragments_in_state(raw_right, step.resulting_state)
 
 
 def _bond_electron_valid(step: QualityStep) -> Tuple[bool, Optional[str]]:
@@ -427,6 +441,13 @@ def _atom_balanced(step: QualityStep, starting_materials: Sequence[str] = ()) ->
         return False, {"error": "unparseable species"}
     keys = set(left) | set(right)
     delta = {k: right.get(k, 0) - left.get(k, 0) for k in sorted(keys) if right.get(k, 0) != left.get(k, 0)}
+    if delta and step.excess_reactants:
+        # The harness validator reconciled this step with equivalents of a reagent the
+        # scorer cannot see in the starting materials (a solvent or base named by the
+        # run's condition assessment). Check its record instead of trusting it.
+        drawn = _composition(list(step.current_state) + list(step.excess_reactants))
+        if drawn is not None and all(right.get(k, 0) == drawn.get(k, 0) for k in set(right) | set(drawn)):
+            return True, {"delta": delta, "recorded_excess_reagent": list(step.excess_reactants)}
     if delta and starting_materials:
         from mechanistic_agent.core.mechanism_audit import excess_reagent_equivalents
 
@@ -442,10 +463,27 @@ def _atom_balanced(step: QualityStep, starting_materials: Sequence[str] = ()) ->
     return not delta, {"delta": delta}
 
 
+def _drawn_reactants(step: QualityStep, balance_detail: Mapping[str, Any]) -> List[str]:
+    """Extra reagent equivalents a balanced step reacted beyond its recorded state: the
+    harness's record, or the excess reagent ``_atom_balanced`` found among the starting
+    materials (the same rule for a baseline step)."""
+    if step.excess_reactants:
+        return list(step.excess_reactants)
+    excess = balance_detail.get("excess_reagent") if isinstance(balance_detail, Mapping) else None
+    if not isinstance(excess, Mapping):
+        return []
+    species = str(excess.get("species") or "").strip()
+    try:
+        count = int(excess.get("count") or 0)
+    except (TypeError, ValueError):
+        return []
+    return [species] * count if species and 0 < count <= 6 else []
+
+
 def score_step(step: QualityStep, starting_materials: Sequence[str], products: Sequence[str]) -> Dict[str, Any]:
     balanced, balance_detail = _atom_balanced(step, starting_materials)
     arrows_ok, arrows_error = _bond_electron_valid(step)
-    smirks_ok = _smirks_matches_states(step)
+    smirks_ok = _smirks_matches_states(step, _drawn_reactants(step, balance_detail))
     progress = Counter(_canon_list(step.current_state)) != Counter(_canon_list(step.resulting_state))
     conserved, conserved_error = _electron_conserved(step)
     checks = {"atom_balance": balanced, "arrows": arrows_ok, "smirks_matches_states": smirks_ok, "state_progress": progress}
@@ -467,11 +505,15 @@ def score_step(step: QualityStep, starting_materials: Sequence[str], products: S
 
 
 def _introductions(steps: Sequence[QualityStep], starting_materials: Sequence[str]) -> List[Dict[str, Any]]:
-    """Species entering a step's current state that the previous state did not hold."""
+    """Species entering a step's current state that the previous state did not hold.
+
+    An extra reagent equivalent the harness recorded for a step (``excess_reactants``)
+    enters here too, so it is judged like a species a baseline step writes into its
+    state: supplied by the starting materials or the conditions, or unexplained."""
     out: List[Dict[str, Any]] = []
     previous = Counter(_canon_list(starting_materials))
     for step in steps:
-        current = Counter(_canon_list(step.current_state))
+        current = Counter(_canon_list(list(step.current_state) + list(step.excess_reactants)))
         new = current - previous
         if new:
             out.append({"step_index": step.step_index, "species": sorted(new.elements())})
@@ -760,8 +802,22 @@ def steps_from_snapshot(snapshot: Mapping[str, Any]) -> List[QualityStep]:
                     break
         current, added = _with_added_reactants(payload)
         path.append(QualityStep(index, current, list(payload.get("resulting_state") or []),
-                                smirks, pushes, added))
+                                smirks, pushes, added, _drawn_equivalents(payload)))
     return path
+
+
+def _drawn_equivalents(payload: Mapping[str, Any]) -> List[str]:
+    """The extra reagent equivalents the harness validator recorded for a step
+    (``excess_reagent_reconciled`` with a positive count), one entry per copy."""
+    record = payload.get("excess_reagent_reconciled")
+    if not isinstance(record, Mapping):
+        return []
+    species = str(record.get("species") or "").strip()
+    try:
+        count = int(record.get("count") or 0)
+    except (TypeError, ValueError):
+        return []
+    return [species] * count if species and 0 < count <= 6 else []
 
 
 def _with_added_reactants(payload: Mapping[str, Any]) -> Tuple[List[str], List[str]]:

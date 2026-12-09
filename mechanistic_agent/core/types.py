@@ -871,12 +871,19 @@ class RunConfig:
     # the step heavy-atom balanced (core/spectators.py).
     spectator_carry_enabled: bool = True
     # Restore stereo descriptors the model dropped from atoms a step does not
-    # touch (core/stereo_carry.py). It never rejects a step. Off by default: on
-    # the stored CbyD dev100 harness runs it restores something in 8 of 343
-    # steps and changes no final product, because the stereo those runs lose is
-    # at new or reacting centres, which only the model can assign. A drop is
-    # reported as ``stereo_dropped`` either way.
+    # touch (core/stereo_carry.py). It never rejects a step. Off here, on in the
+    # ``threaded_unified`` harness defaults since 2026-12-08. An offline replay of
+    # the stored CbyD dev100 harness runs restores something in few steps and
+    # changes no final product, but that is a floor: a replay cannot pass the
+    # restored stereo on to later steps, which were recorded without it. A drop
+    # is reported as ``stereo_dropped`` either way.
     stereo_carry_enabled: bool = False
+    # On the first proposal round of a step, reject a candidate that draws its
+    # result with no stereo at all, or whose SMIRKS reacts a whole species the
+    # reaction does not have, and say so in the next proposal. Later rounds
+    # accept and only report (``notation_check``), so the cost is at most one
+    # extra proposal per step (Coordinator._notation_checks).
+    notation_gate_enabled: bool = True
     candidate_rescue_enabled: bool = True
     step_mapping_enabled: bool = True
     arrow_push_annotation_enabled: bool = True

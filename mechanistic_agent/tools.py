@@ -64,6 +64,7 @@ from .core.reaction_type_templates import (
 )
 from .core.chemistry_backend import execute_chemistry_check
 from .core.chemistry_backend import ChemistryBackendConfig, resolve_rdkit_cli_command
+from .core.smirks_repair import explicit_proton_transfer, repair_explicit_hydrogen_counts
 from .core.radical_validation import (
     moves_agree,
     radical_states_match,
@@ -6529,11 +6530,35 @@ def propose_intermediates(
                     validated_state.append(canonical_species)
                 item["resulting_state"] = validated_state
 
+            # Mechanical notation slips, fixed before anything reads the SMIRKS: a bracket
+            # that double-counts an explicit mapped hydrogen, and a pure proton transfer
+            # drawn with the hydrogen folded (core/smirks_repair.py).
+            hydrogen_fixed, hydrogen_changes = repair_explicit_hydrogen_counts(item.get("reaction_smirks"))
+            if hydrogen_changes:
+                item["reaction_smirks_as_proposed"] = item.get("reaction_smirks")
+                item["reaction_smirks"] = hydrogen_fixed
+                item["smirks_hydrogen_repair"] = hydrogen_changes
+            proton_transfer = explicit_proton_transfer(item.get("reaction_smirks"), item.get("electron_pushes"))
+            if proton_transfer:
+                item.setdefault("reaction_smirks_as_proposed", item.get("reaction_smirks"))
+                item["electron_pushes_as_proposed"] = item.get("electron_pushes")
+                item["reaction_smirks"] = proton_transfer["reaction_smirks"]
+                item["electron_pushes"] = proton_transfer["electron_pushes"]
+                item["proton_transfer_rewrite"] = {
+                    key: proton_transfer[key] for key in ("donor", "acceptor", "hydrogen")
+                }
             repaired, repair_reason = repair_candidate_reaction_smirks(
                 reaction_smirks=item.get("reaction_smirks"),
                 electron_pushes=item.get("electron_pushes"),
             )
             if not repaired:
+                # Keep what was refused, so a rejected proposal can be diagnosed.
+                item["validation_error"] = {
+                    "field": "reaction_smirks",
+                    "code": repair_reason or "reaction_smirks_invalid",
+                    "message": f"reaction_smirks could not be normalised ({repair_reason or 'invalid'})",
+                    "input": str(item.get("reaction_smirks") or "")[:600],
+                }
                 return False, repair_reason or "reaction_smirks_invalid"
             item["reaction_smirks"] = repaired
             if repair_reason:

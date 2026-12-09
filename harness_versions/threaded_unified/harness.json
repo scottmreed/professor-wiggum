@@ -391,7 +391,8 @@
   "run_config_defaults": {
     "proceed_on_validation_failure": false,
     "proceed_only_on_arrow_push_failure": false,
-    "balance_mode": "proton_deferred"
+    "balance_mode": "proton_deferred",
+    "stereo_carry_enabled": true
   },
   "topology_profiles": {
     "sas": {
@@ -433,6 +434,11 @@
         "version": 1,
         "date": "2026-10-16",
         "description": "Created from jev_reaction_type: four pre-loop decisions merged into unified_preanalysis (Jev dropped), mechanism proposals threaded with rewind to the last accepted step, branch forks on backtrack and compaction; step_atom_mapping disabled; example reaction-type bypass off."
+      },
+      {
+        "version": 2,
+        "date": "2026-12-08",
+        "description": "stereo_carry_enabled on: stereo descriptors the model drops from atoms a step does not touch are restored before validation. In the 14 reruns of stopped CbyD dev100 cases, 5 finished with the right skeleton and wrong stereo, and two steps drew every centre flat."
       }
     ]
   }
