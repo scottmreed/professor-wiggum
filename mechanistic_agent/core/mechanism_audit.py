@@ -161,6 +161,34 @@ def _dropped_spare_equivalents(steps: Sequence[Mapping[str, Any]], pool: Any) ->
     return dropped
 
 
+def _drawn_spare_equivalents(steps: Sequence[Mapping[str, Any]], pool: Any) -> Dict[str, List[int]]:
+    """Pool species that steps drew in as spare equivalents, species -> one step index per copy.
+
+    The step validator passes a step whose only imbalance is whole extra equivalents of a pool
+    species carried intact (``excess_reagent_equivalents`` with a positive count): a second
+    Grignard beside the one that deprotonates N-H. When a later step consumes that equivalent,
+    the net equation holds atoms the starting side never listed. The recorded
+    ``excess_reagent_reconciled`` is used when present; otherwise (quality_v1 audits bare states)
+    it is recomputed, as for dropped spares."""
+    drawn: Dict[str, List[int]] = {}
+    for step in steps:
+        record = step.get("excess_reagent_reconciled")
+        if not (isinstance(record, Mapping) and record.get("species")):
+            if step.get("balance_flag"):
+                continue
+            record = excess_reagent_equivalents(
+                step.get("current_state") or [], step.get("resulting_state") or [], pool
+            )
+        if not record or int(record.get("count") or 0) <= 0:
+            continue
+        try:
+            species = canonical(str(record["species"]))
+        except _InvalidSpecies:
+            continue
+        drawn.setdefault(species, []).extend([int(step.get("step_index") or 0)] * int(record["count"]))
+    return drawn
+
+
 def _has_proton_donor_or_acceptor(pool: Counter) -> bool:
     """True when some species can give or take a proton (O/N with H, a lone pair, or a charge)."""
     for smiles in pool:
@@ -490,6 +518,27 @@ def _audit(
                 dropped_species.append(item)
                 break
 
+    # Spare equivalents that validated steps drew in and later steps consumed: the
+    # reagent was used in excess, so those copies belong on the starting side. Tried
+    # last, and all or nothing: the copies must close the net equation exactly, or
+    # leave only proton bookkeeping.
+    excess_consumed: List[Dict[str, Any]] = []
+    if not balanced:
+        drawn = _drawn_spare_equivalents(ordered, reagent_pool)
+        if drawn:
+            remainder = dict(net_delta)
+            for species, steps_ in drawn.items():
+                for key, value in composition(species).items():
+                    remainder[key] = remainder.get(key, 0) - value * len(steps_)
+            remainder = {k: v for k, v in remainder.items() if v}
+            if not remainder or (_is_proton_only(remainder) and _has_proton_donor_or_acceptor(left)):
+                balanced = True
+                proton_reconciled = proton_reconciled or bool(remainder)
+                excess_consumed = [
+                    {"species": species, "count": len(steps_), "steps": sorted(set(steps_))}
+                    for species, steps_ in sorted(drawn.items())
+                ]
+
     # Conjugate acid/base pairs left in the residual (e.g. AcO- vs AcOH, H3O+ vs H2O).
     conjugate_pairs: List[Dict[str, str]] = []
     parents_left = {s: neutral_parent(s) for s in residual_left}
@@ -545,6 +594,8 @@ def _audit(
     if excess_reagent:
         findings.append({"type": "excess_reagent", "species": excess_reagent["species"],
                          "count": excess_reagent["count"], "net_delta": dict(net_delta)})
+    for item in excess_consumed:
+        findings.append({"type": "excess_reagent", "consumed": True, **item})
 
     # A declared transition-metal catalyst must come back by the end of the path
     # (core/catalysis.py); one that does not leaves the grade approximate.
@@ -554,7 +605,8 @@ def _audit(
 
     if not balanced or regeneration.get("unregenerated"):
         grade = "approximate"
-    elif flags or added_left or added_right or proton_reconciled or excess_reagent or excess_steps or dropped_species:
+    elif (flags or added_left or added_right or proton_reconciled or excess_reagent or excess_steps
+          or excess_consumed or dropped_species):
         grade = "reconciled"
     else:
         grade = "exact"
@@ -606,6 +658,7 @@ def _audit(
         "proton_reconciled": proton_reconciled,
         "excess_reagent_reconciled": excess_reagent,
         "excess_reagent_steps": excess_steps,
+        "excess_equivalents_consumed": excess_consumed,
         "dropped_species": dropped_species,
         "catalysts": catalysts,
         "spectators": spectators,

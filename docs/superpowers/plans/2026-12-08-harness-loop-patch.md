@@ -172,7 +172,7 @@ this plan and why, and the offline measurements are in the spec, section 11 ("As
 | 8 Additions ledger | Done as reporting only: no `additions_pending`, no grade tightening; double-counted `add_products` fixed |
 | 9 quality_v1 applies additions | Done (`add_reactants` only); offline replay recorded in the spec |
 | 10 Config and budgets | Done (`unattended`, `max_path_restarts`, `max_total_runtime_seconds`; set by `main.py eval`, opt-in on the API) |
-| 11 Backtrack and restart instead of pause | Done for (a), (b), (d), (e), (f) and the proposal-phase exits; (c) flagged advance not built |
+| 11 Backtrack and restart instead of pause | Done for (a), (b), (d), (e), (f) and the proposal-phase exits; (c) flagged advance built after the 2026-12-08 decision (spec section 12) |
 | 12 Restart on a poor audit | Done, opt-in (`restart_on_poor_audit`, default off) |
 | 13 Stereo carry | Done, opt-in (`stereo_carry_enabled`, default off); `stereo_dropped` always reported |
 

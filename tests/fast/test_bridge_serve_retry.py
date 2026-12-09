@@ -148,3 +148,30 @@ def test_command_responder_never_sees_request_context(tmp_path) -> None:
     assert "context" not in handed
     assert "secret-run-id" not in seen.read_text()
     assert handed["model_input"]["tool_choice"] == TOOL
+
+
+# Exits with the responder's configuration-error code, as a wrong CLI does.
+MISCONFIGURED_RESPONDER = """
+import sys
+sys.stderr.write("responder misconfigured: /usr/local/bin/claude rejected the responder command")
+sys.exit(78)
+"""
+
+
+def test_misconfigured_responder_is_not_retried(tmp_path) -> None:
+    bridge_dir = tmp_path / "bridge"
+    adapter = AgentBridgeAdapter(model="agent-bridge", bridge_dir=str(bridge_dir), timeout=600)
+    req = _request(adapter, "x")
+
+    result = _serve(
+        bridge_dir, _command(tmp_path, MISCONFIGURED_RESPONDER),
+        "--retries", "3", "--retry-wait", "30", "--once",
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "attempt 1/4" in result.output and "wrote error response" in result.output
+    assert "retrying" not in result.output
+    payload = json.loads((bridge_dir / "responses" / req.name).read_text())
+    assert payload["tool_calls"] == [] and "misconfigured" in payload["error"]
+    with pytest.raises(AgentBridgeResponderError, match="misconfigured"):
+        adapter._await_response(req)

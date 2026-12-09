@@ -7025,6 +7025,11 @@ def propose_intermediates(
             "error": f"LLM call failed: {str(e)}",
             "message": "Using heuristic fallback due to LLM error",
         }
+        if response is None:
+            # No model answered (provider or bridge-responder outage), as opposed to
+            # an answer that could not be used. The coordinator ends the run as
+            # inference_unavailable instead of counting this as a bad proposal.
+            fallback_payload["no_model_response"] = True
         if compaction_notes:
             fallback_payload["prompt_compacted"] = True
             fallback_payload["compaction_warning"] = (

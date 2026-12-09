@@ -1716,6 +1716,8 @@ def create_app(
                     reaction_template_policy="auto",
                     reaction_template_confidence_threshold=0.65,
                     reaction_template_margin_threshold=0.10,
+                    # Nobody resumes a runset case: a dead end backtracks or restarts.
+                    unattended=True,
                 )
                 store.append_event(
                     run_id,
@@ -1723,7 +1725,9 @@ def create_app(
                     {"eval_run_id": eval_run_id, "case_id": case_id},
                 )
                 manager.start(run_id)
-                snapshot = _wait_for_run(run_id, timeout_seconds=payload.max_runtime_seconds + 30.0)
+                # A restarted path gets its own max_runtime_seconds; the run as a whole
+                # is bounded by twice that (RunConfig.max_total_runtime_seconds).
+                snapshot = _wait_for_run(run_id, timeout_seconds=2 * payload.max_runtime_seconds + 30.0)
 
                 # Compare with known answers when verified_mechanism is present.
                 expected = case.get("expected") or {}
@@ -3711,9 +3715,11 @@ def create_app(
                 reaction_template_policy="auto",
                 reaction_template_confidence_threshold=0.65,
                 reaction_template_margin_threshold=0.10,
+                unattended=True,
             )
             manager.start(run_id)
-            snapshot = _wait_for_run(run_id, timeout_seconds=210.0)
+            # Twice max_runtime_seconds (a restarted path gets its own clock), plus slack.
+            snapshot = _wait_for_run(run_id, timeout_seconds=390.0)
             expected = case.get("expected") or {}
             graded = _grade_eval_snapshot(snapshot, expected if isinstance(expected, dict) else {})
 

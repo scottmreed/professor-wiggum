@@ -456,9 +456,106 @@ Not measured: whether the 14 stopped runs now finish. That needs model calls (se
 
 ### 11.5 Open decisions
 
+Answered on 2026-12-08: see section 12.
+
 1. Flagged advance at the end of the restart budget (trigger 3): may it override `balance_mode`?
 2. Turn `restart_on_poor_audit` on for an experiment, given the 7-of-14 result?
 3. Keep the in-place scoring change, or publish it as a new scoring version? Harness records
    published before it would score a rescued step lower than records published after.
 4. Should the embedded runtime (ChemIllusion) and the API runsets run unattended?
 5. Stereo: ship the prompt sentence through the evidence gate?
+
+## 12. Decisions on 11.5 and what the first reruns showed (2026-12-08)
+
+### 12.1 Decisions
+
+| 11.5 item | Decision | Built |
+|---|---|---|
+| 1. Flagged advance may override `balance_mode` | Yes | `Coordinator._last_resort_candidate`: when no stored alternative and no restart is left, a candidate whose only failed check is atom balance is accepted as `soft_advance` with `balance_flag.last_resort`. At most `max_last_resort_advances` per path (default 2, 0 = off). A restart is always tried first. |
+| 2. `restart_on_poor_audit` for an experiment | Yes | `main.py eval --restart-on-poor-audit`, recorded in the eval run's metadata. Still off by default. |
+| 3. Scoring change in place or a new version | Plan re-runs and re-scores of old data, starting small | 12.4 |
+| 4. Embedded runtime and API runsets unattended | Yes, ChemIllusion too | `EmbeddedMechanismRuntime.create_run` defaults `unattended` to true. The API runsets and the verification job set it and wait twice `max_runtime_seconds`. ChemIllusion branch `agent/wiggum-unattended-runs` sends `unattended: true` and allowlists `path_restarted`, `path_selected` and `restored` in exported replays. |
+| 5. Stereo prompt sentence | No | Nothing. Stereo carry stays opt-in. |
+
+### 12.2 Reruns of four stopped cases
+
+Four of the 14 stopped dev100 cases were rerun on the branch (eval runs `90918c3a`, `cb44b39e`,
+`1c3fa0b1`, `df7fd463`; Opus 5.5 low, headless responder). All four paused on main and all four
+finish on the branch. Every run logged `spectators_carried` and none logged `path_restarted`, so
+the identity and carry fixes did the work and the second path has not yet run live. One case
+(`cbyd_30e1d3b3`) now reaches the exact product; the other three finish with the product they
+were already heading for (two wrong constitution, one wrong stereo). Four single samples chosen
+as most repairable support no quality claim.
+
+### 12.3 Lessons from those reruns, and what was changed
+
+1. **A correct path was graded `approximate`.** `cbyd_30e1d3b3` uses two equivalents of the
+   Grignard (one deprotonates N–H, one adds) where the pool lists one. The step validator passed
+   step 1 with the second equivalent as excess, but once a later step consumed it the net
+   equation held one whole Grignard too many and the net-level rule, which wants the excess
+   intact, could not see it. `mechanism_audit._drawn_spare_equivalents` now credits spare
+   equivalents that validated steps drew in to the starting side when they close the net equation
+   exactly or leave only protons (`excess_equivalents_consumed`, grade `reconciled`).
+   On the stored dev100 harness runs this resolves 9 of the 14 finished paths that graded
+   `approximate`, including all 7 with the correct product (water, methanol, ammonia, HF, HCl used
+   in excess). That is also the set `restart_on_poor_audit` would have restarted, so the
+   experiment in decision 2 is now much less likely to trade away a correct answer.
+2. **An outage looked like a model failure.** Six earlier reruns had no model answer: the headless
+   responder ran the first `claude` on `PATH`, an old install that rejects `--model`. Each request
+   was retried four times (about 215 s), the proposal tool then tried its fallback model, and the
+   run ended as `proposal_incomplete_loop`, the same reason a model that omits SMIRKS gets. Now:
+   two unanswered proposals in a row end the run as `inference_unavailable`; `main.py eval` warns
+   about such cases; the responder exits 78 at once on a CLI that cannot run the command and
+   `bridge-serve` does not retry it; `--check` reports the binary and version before a run.
+3. **Finishing is not correctness.** Three of the four repaired runs still end on the wrong
+   product. The loop patch removes stops; it does not change which reaction the model picks.
+   The remaining gap to the baseline has to be measured on the full paired dev100.
+
+Not changed: the fallback model. A bridge run whose responder fails still tries the catalog
+fallback (`gpt-4o`), which fails on the missing key in a few hundred milliseconds. It is noise in
+the event log, not a cost.
+
+### 12.4 Re-scoring and re-running old data: start small
+
+What changed in scoring on this branch, both applied in place under `quality_v1`/`quality_v2`:
+rescue `add_reactants` are folded into the scored state (11.2), and the closure audit credits
+consumed excess equivalents of a starting material (12.3).
+
+Measured offline, nothing written:
+
+| Stored runs | Cases | Scores that move | Effect |
+|---|---|---|---|
+| dev100 harness, additions folded in | 100 | 19 | mean quality_v1 729.8 → 732.0 |
+| dev100 harness, consumed-excess rule | 100 | 2 | one case passes that did not |
+| dev100 baseline, both changes | 100 | 0 | none |
+| Four November before/after sets (resonance, radical), all changes | 40 | 3 | +74 quality_v1 points each, pass false → true; quality_v2 unchanged in all 40 |
+
+In the November sets the same case moves in both arms of the resonance pair, so that comparison
+is unchanged; in the radical pair only the "before" arm moves, which narrows its mean gap by 7.4
+points.
+
+Limits found:
+
+- The eval runs behind the October leaderboard records (`results/runs/2026-09-29…` to
+  `2026-10-11…`) are not in this checkout's store (`../wiggum-data`), and published records carry
+  no steps. Those records can only be re-scored from the store that produced them, or re-run.
+- The CbyD `invalid_path` label reads the run's own audit for harness runs and the scorer's
+  closure for baseline runs. The run's audit uses the wider reagent pool (starting materials plus
+  the conditions step's acid/base candidates), so the consumed-excess rule reaches further for
+  the harness than for the baseline. 49 of 50 baseline paths in each dev100 half grade
+  `approximate` in the closure today.
+
+Plan, smallest first:
+
+1. Done: dry-run re-score of everything re-scorable in the local store (table above).
+2. Rerun the other ten stopped dev100 cases on the branch, with `--restart-on-poor-audit` off.
+   These include the five all-rejected and two incomplete-proposal stops, which are the cases
+   that should exercise the second path and the last-resort advance.
+3. Paired dev100 on the branch, harness arm only (the baseline arm is unchanged code and its
+   stored runs stand): about 1.5–2.5 hours in parallel through the headless responder. Compare
+   with yesterday's harness numbers under the new scoring, both arms re-scored from the store.
+4. Same 100 cases with `--restart-on-poor-audit`, to see how often it fires and what it keeps.
+5. Medium tier, for the evidence gate.
+6. Only then decide about the published board: re-run the October hard10 pairs on the branch, or
+   find their store and re-score. Until then the board keeps its numbers, and any new record is
+   published with a note that rescued steps are scored with their additions.

@@ -852,11 +852,17 @@ class RunConfig:
     # once (coordinator "second path"). Interactive runs keep the pause.
     unattended: bool = False
     max_path_restarts: int = 1
+    # When no alternative and no restart is left, an unattended run accepts a
+    # candidate whose only failed check is atom balance as a flagged step, whatever
+    # balance_mode says, so the path can finish and the audit can settle or report
+    # the flag. At most this many per path; 0 turns it off.
+    max_last_resort_advances: int = 2
     # Products hidden only: also restart a path the model declared finished when
     # its overall equation does not balance, and keep the better-graded path. Off
-    # by default: on the stored CbyD dev100 harness runs 14 of 86 finished paths
-    # meet the condition and 7 of those already have the correct product, so the
-    # audit grade does not tell a wrong route from a right one well enough.
+    # by default, on for experiments (main.py eval --restart-on-poor-audit). On the
+    # stored CbyD dev100 harness runs 14 of 86 finished paths met the condition, 7
+    # of them with the correct product; the audit now credits excess equivalents
+    # that a later step consumed, which resolves 9 of the 14, including all 7.
     restart_on_poor_audit: bool = False
     # Each path gets max_runtime_seconds; this bounds the whole run. None = twice that.
     max_total_runtime_seconds: Optional[float] = None

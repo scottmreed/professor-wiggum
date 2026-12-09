@@ -102,6 +102,10 @@ class _LoopContext:
     # The state the loop started from: where a path restart returns to.
     entry: Dict[str, Any]
     restart_notes: Dict[int, str] = field(default_factory=dict)
+    # Steps accepted as a last-resort flagged advance on the current path.
+    last_resort_steps: Dict[int, bool] = field(default_factory=dict)
+    # Consecutive proposals that no model answered (provider or responder outage).
+    no_response_streak: int = 0
     reset_clock: bool = False
     completed: bool = False
 
@@ -113,6 +117,7 @@ class _LoopContext:
             self.reproposal_hints,
             self.prevalidation_signatures,
             self.restart_notes,
+            self.last_resort_steps,
         ):
             for key in [k for k in table if k > step_index]:
                 del table[key]
@@ -284,6 +289,7 @@ class RunCoordinator:
             unattended=self._coerce_bool(config.get("unattended", False), False),
             max_path_restarts=max(0, self._coerce_int(config.get("max_path_restarts", 1), 1)),
             restart_on_poor_audit=self._coerce_bool(config.get("restart_on_poor_audit", False), False),
+            max_last_resort_advances=max(0, self._coerce_int(config.get("max_last_resort_advances", 2), 2)),
             max_total_runtime_seconds=(
                 self._coerce_float(config.get("max_total_runtime_seconds"), 0.0) or None
                 if config.get("max_total_runtime_seconds") is not None
@@ -1721,6 +1727,7 @@ class RunCoordinator:
             "stereo_carry_enabled",
             "max_path_restarts",
             "restart_on_poor_audit",
+            "max_last_resort_advances",
         }
     )
 
@@ -3186,11 +3193,16 @@ class RunCoordinator:
                     details = check.get("details") if isinstance(check.get("details"), dict) else {}
                     error = str(details.get("error") or check.get("message") or "") or None
                     break
-        return {
+        flag: Dict[str, Any] = {
             "reason": "balance_pending",
             "failed_checks": ["atom_balance"],
             "error": error,
         }
+        if output.get("soft_advance_last_resort"):
+            # Taken because nothing else was left, in a balance mode that would not
+            # have deferred this residual.
+            flag["last_resort"] = True
+        return flag
 
     @staticmethod
     def _validation_check_passed(validation: Dict[str, Any], check_name: str) -> bool:
@@ -3353,6 +3365,61 @@ class RunCoordinator:
                 validation_summary=validation,
             )
         return None
+
+    def _record_balance_pending_advance(
+        self,
+        state: RunState,
+        candidate: BranchCandidate,
+        failed_checks: Sequence[str],
+        *,
+        last_resort: bool = False,
+    ) -> None:
+        """Event and step row for a step accepted with its atom balance still open."""
+        extra = {"last_resort": True, "balance_mode": state.run_config.balance_mode} if last_resort else {}
+        self.store.append_event(
+            state.run_id,
+            "mechanism_step_soft_advance",
+            {
+                "step_index": state.step_index + 1,
+                "reason": "balance_pending",
+                "failed_checks": list(failed_checks),
+                "soft_intermediate_smiles": candidate.intermediate_smiles,
+                "soft_resulting_state": list(candidate.resulting_state),
+                "balance_pending_validation": candidate.validation_summary,
+                **extra,
+            },
+            step_name="mechanism_synthesis",
+        )
+        soft_validation = StepValidationResult(
+            checks=[
+                StepValidationCheck(
+                    name="soft_advance",
+                    passed=False,
+                    details={
+                        "reason": "balance_pending",
+                        "failed_checks": list(failed_checks),
+                        "validation": dict(candidate.validation_summary or {}),
+                        **extra,
+                    },
+                )
+            ]
+        )
+        soft_step = StepResult(
+            step_name="mechanism_synthesis",
+            tool_name="predict_mechanistic_step",
+            output={
+                **(candidate.mechanism_output or {}),
+                "soft_advance": True,
+                "soft_advance_reason": "balance_pending",
+                "failed_checks": list(failed_checks),
+                "balance_pending_validation": dict(candidate.validation_summary or {}),
+            },
+            attempt=state.step_index + 1,
+            retry_index=0,
+            source="deterministic",
+            validation=soft_validation,
+        )
+        self._record_step(state, soft_step)
 
     def _pause_for_retry_exhaustion(
         self,
@@ -5196,6 +5263,40 @@ class RunCoordinator:
     def _second_path_enabled(self, state: RunState) -> bool:
         return bool(getattr(state.run_config, "unattended", False)) and state.mode == "unverified"
 
+    def _restart_available(self, state: RunState, ctx: "_LoopContext") -> bool:
+        return (
+            state.path_restarts < max(0, int(state.run_config.max_path_restarts))
+            and state.step_index > int(ctx.entry["step_index"])
+        )
+
+    def _last_resort_candidate(
+        self,
+        state: RunState,
+        ctx: "_LoopContext",
+        candidate_attempts: List[Tuple[Dict[str, Any], Dict[str, Any]]],
+    ) -> Optional[BranchCandidate]:
+        """The flagged advance an unattended run takes when nothing else is left.
+
+        Every candidate failed, the reproposals are spent, no stored alternative
+        remains and the path cannot be restarted. A candidate whose only failed check
+        is atom balance (bond/electron and state progress pass) is then accepted as a
+        flagged step whatever ``balance_mode`` says, so the path can finish and the
+        audit can settle or report the flag. At most ``max_last_resort_advances`` per
+        path; any other failure still ends the run."""
+        if not self._second_path_enabled(state) or state.stop_requested:
+            return None
+        limit = max(0, int(getattr(state.run_config, "max_last_resort_advances", 0) or 0))
+        if len(ctx.last_resort_steps) >= limit:
+            return None
+        if self._peek_next_alternative(state) is not None or self._restart_available(state, ctx):
+            return None
+        candidate = self._best_balance_pending_candidate(candidate_attempts=candidate_attempts, proton_only=False)
+        if candidate is None:
+            return None
+        candidate.mechanism_output["soft_advance_last_resort"] = True
+        ctx.last_resort_steps[state.step_index + 1] = True
+        return candidate
+
     def _second_path(
         self,
         state: RunState,
@@ -5218,10 +5319,7 @@ class RunCoordinator:
             if fork is not None:
                 ctx.forget_after(fork)
                 return "continue"
-            if (
-                state.path_restarts < max(0, int(state.run_config.max_path_restarts))
-                and state.step_index > int(ctx.entry["step_index"])
-            ):
+            if self._restart_available(state, ctx):
                 self._restart_path(state, ctx, reason=reason, failed_checks=failed_checks)
                 return "continue"
             return "finish" if self._settle_paths(state, completed=False) == "finish" else ""
@@ -6369,6 +6467,36 @@ class RunCoordinator:
                         },
                     )
                     return
+                # No model answered at all (provider or bridge-responder outage). That
+                # is not a bad proposal: asking again only waits out the outage's
+                # timeouts, and the run must not be read as a model failure. One more
+                # try, then the run ends with its own reason.
+                if proposal_output.get("no_model_response"):
+                    ctx.no_response_streak += 1
+                    if ctx.no_response_streak >= 2:
+                        if state.best_path is not None and state.best_path.get("completed"):
+                            if self._settle_paths(state, completed=False) == "finish":
+                                ctx.completed = True
+                                break
+                        self.store.set_run_status(state.run_id, "failed")
+                        self.store.append_event(
+                            state.run_id,
+                            "run_failed",
+                            {
+                                "reason": "inference_unavailable",
+                                "step_index": state.step_index + 1,
+                                "consecutive_unanswered_proposals": ctx.no_response_streak,
+                                "error": str(proposal_output.get("error") or "")[:1000],
+                            },
+                        )
+                        print(
+                            f"WARNING no model answer: run={state.run_id} step={state.step_index + 1} "
+                            f"error={str(proposal_output.get('error') or '')[:300]}",
+                            file=sys.stderr,
+                        )
+                        return
+                else:
+                    ctx.no_response_streak = 0
                 rejected_candidates = proposal_output.get("rejected_candidates")
                 rejected_candidate_count = (
                     len(rejected_candidates)
@@ -6999,48 +7127,9 @@ class RunCoordinator:
                             ),
                         )
                         if balance_pending_candidate is not None:
-                            self.store.append_event(
-                                state.run_id,
-                                "mechanism_step_soft_advance",
-                                {
-                                    "step_index": state.step_index + 1,
-                                    "reason": "balance_pending",
-                                    "failed_checks": last_failed_checks,
-                                    "soft_intermediate_smiles": balance_pending_candidate.intermediate_smiles,
-                                    "soft_resulting_state": list(balance_pending_candidate.resulting_state),
-                                    "balance_pending_validation": balance_pending_candidate.validation_summary,
-                                },
-                                step_name="mechanism_synthesis",
+                            self._record_balance_pending_advance(
+                                state, balance_pending_candidate, last_failed_checks
                             )
-                            soft_validation = StepValidationResult(
-                                checks=[
-                                    StepValidationCheck(
-                                        name="soft_advance",
-                                        passed=False,
-                                        details={
-                                            "reason": "balance_pending",
-                                            "failed_checks": list(last_failed_checks),
-                                            "validation": dict(balance_pending_candidate.validation_summary or {}),
-                                        },
-                                    )
-                                ]
-                            )
-                            soft_step = StepResult(
-                                step_name="mechanism_synthesis",
-                                tool_name="predict_mechanistic_step",
-                                output={
-                                    **(balance_pending_candidate.mechanism_output or {}),
-                                    "soft_advance": True,
-                                    "soft_advance_reason": "balance_pending",
-                                    "failed_checks": list(last_failed_checks),
-                                    "balance_pending_validation": dict(balance_pending_candidate.validation_summary or {}),
-                                },
-                                attempt=state.step_index + 1,
-                                retry_index=0,
-                                source="deterministic",
-                                validation=soft_validation,
-                            )
-                            self._record_step(state, soft_step)
                             chosen = balance_pending_candidate
                             validated = [chosen]
 
@@ -7192,6 +7281,18 @@ class RunCoordinator:
                             },
                             step_name="mechanism_step_proposal",
                         )
+
+                    if not validated:
+                        # Nothing else to try (no alternative, no restart left): an
+                        # unattended run advances on a candidate that fails only
+                        # atom balance, flagged for the audit.
+                        last_resort = self._last_resort_candidate(state, ctx, candidate_attempts)
+                        if last_resort is not None:
+                            self._record_balance_pending_advance(
+                                state, last_resort, last_failed_checks, last_resort=True
+                            )
+                            chosen = last_resort
+                            validated = [chosen]
 
                     if not validated:
                         # An unattended run takes the alternative or restarts the
@@ -7504,12 +7605,14 @@ class RunCoordinator:
             grade = "reconciled"
         # The residual is exactly n protons from an acid/base catalyst whose conjugate
         # was not carried in the state, n whole equivalents of a pool species used in
-        # excess (TFA as the solvent), or a small species a step stopped carrying (a
-        # leaving water, a spare K+ counter-ion): reconciled by the audit, no LLM.
+        # excess (TFA as the solvent, or a second Grignard a later step consumed), or a
+        # small species a step stopped carrying (a leaving water, a spare K+
+        # counter-ion): reconciled by the audit, no LLM.
         audit_reconciled = (
             bool(
                 audit.get("proton_reconciled")
                 or audit.get("excess_reagent_reconciled")
+                or audit.get("excess_equivalents_consumed")
                 or audit.get("dropped_species")
             )
             and audit.get("grade") == "reconciled"

@@ -60,9 +60,13 @@ class EmbeddedMechanismRuntime:
     # -- lifecycle ---------------------------------------------------------
 
     def create_run(self, request: Dict[str, Any]) -> str:
-        """Create a run from a ``CreateRunRequest``-shaped dict. Raises ValueError on bad input."""
+        """Create a run from a ``CreateRunRequest``-shaped dict. Raises ValueError on bad input.
+
+        An embedded run is unattended unless the host says otherwise: ``execute``
+        returns a final status and this class has no resume, so a dead end takes a
+        stored alternative or restarts the path instead of pausing."""
         try:
-            payload = CreateRunRequest(**dict(request))
+            payload = CreateRunRequest(**{"unattended": True, **dict(request)})
             response = self._create_endpoint(payload)
         except HTTPException as exc:
             raise ValueError(str(exc.detail)) from exc

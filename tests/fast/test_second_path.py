@@ -37,6 +37,10 @@ class _Proposals:
         self.guidance.append(dict(template_guidance or {}))
         if item == "FINAL":
             output: Dict[str, Any] = {"step_classification": "final_step", "candidates": []}
+        elif item == "NO_ANSWER":
+            # What tools.propose_intermediates returns when no model answered.
+            output = {"status": "fallback", "non_executable_fallback": True, "no_model_response": True,
+                      "error": "LLM call failed: agent-bridge: responder failed", "intermediates": [], "candidates": []}
         elif item == "REJECTED":
             # Every candidate refused before validation (no executable candidate).
             output = {
@@ -80,6 +84,21 @@ def _setup(tmp_path, proposals: _Proposals, outcomes: Dict[str, Any], **config: 
     def _try(st: RunState, cand: Dict[str, Any], *_a: Any, **_k: Any) -> Dict[str, Any]:
         name = str(cand.get("intermediate_smiles"))
         resulting = outcomes[name]
+        if isinstance(resulting, tuple):
+            # ("balance_only", state): fails atom balance and nothing else.
+            _kind, flagged_state = resulting
+            return {
+                "status": "failed", "branch_candidate": None,
+                "last_validation": {"passed": False, "checks": [
+                    {"name": "atom_balance", "passed": False, "details": {"error": "surplus C1"}},
+                    {"name": "bond_electron", "passed": True},
+                    {"name": "state_progress", "passed": True},
+                ]},
+                "failed_checks": ["atom_balance"], "validation_signature": f"sig-{name}",
+                "candidate_rank": int(cand.get("rank") or 1), "rescue_attempted": False, "rescue_outcome": "none",
+                "mechanism_output": {"current_state": list(st.current_state), "resulting_state": list(flagged_state),
+                                     "contains_target_product": False},
+            }
         if resulting is None:
             return {
                 "status": "failed", "branch_candidate": None,
@@ -339,3 +358,111 @@ def test_proposal_phase_failure_without_restarts_left_still_fails_the_run(tmp_pa
     (failed,) = _events(store, run_id, "run_failed")
     assert failed["reason"] == "proposal_all_candidates_rejected"
     assert store.get_run_row(run_id)["status"] == "failed"
+
+
+# --- last resort: a flagged advance when no alternative and no restart is left ---
+
+BALANCE_ONLY = ("balance_only", UNBALANCED)
+
+
+def test_last_resort_accepts_a_balance_only_failure_when_nothing_else_is_left(tmp_path) -> None:
+    # balance_mode is strict here: the advance overrides it, flagged for the audit.
+    proposals = _Proposals(["CCO", "odd", "odd", "FINAL"])
+    store, run_id, coordinator, state = _setup(
+        tmp_path, proposals, {"CCO": BALANCED_1, "odd": BALANCE_ONLY}, max_path_restarts=0
+    )
+    assert state.run_config.balance_mode == "strict"
+    coordinator._run_mechanism_loop(state, threading.Event(), harness=None)
+
+    assert _path(store, run_id) == ["CCO", "odd"]
+    assert state.declared_complete is True and not _events(store, run_id, "run_paused")
+    (soft,) = _events(store, run_id, "mechanism_step_soft_advance")
+    assert soft["last_resort"] is True and soft["balance_mode"] == "strict" and soft["step_index"] == 2
+    accepted = _events(store, run_id, "mechanism_step_accepted")[-1]
+    assert accepted["acceptance_kind"] == "soft_advance"
+    assert accepted["balance_flag"]["last_resort"] is True
+    assert accepted["balance_flag"]["failed_checks"] == ["atom_balance"]
+
+
+def test_a_restart_is_tried_before_the_last_resort(tmp_path) -> None:
+    proposals = _Proposals(["CCO", "odd", "odd", "C=C", "FINAL"])
+    store, run_id, coordinator, state = _setup(
+        tmp_path, proposals, {"CCO": BALANCED_1, "odd": BALANCE_ONLY, "C=C": ALKENE}
+    )
+    coordinator._run_mechanism_loop(state, threading.Event(), harness=None)
+
+    assert len(_events(store, run_id, "path_restarted")) == 1
+    assert not _events(store, run_id, "mechanism_step_soft_advance")
+    assert _path(store, run_id) == ["C=C"]
+
+
+def test_last_resort_is_used_on_the_restarted_path_once_the_restart_is_spent(tmp_path) -> None:
+    # Path 1: CCO, then a dead end. Path 2: C=C, then only a balance-only candidate.
+    proposals = _Proposals(["CCO", "dead", "dead", "C=C", "odd", "odd", "FINAL"])
+    store, run_id, coordinator, state = _setup(
+        tmp_path, proposals, {"CCO": BALANCED_1, "dead": None, "C=C": ALKENE, "odd": BALANCE_ONLY}
+    )
+    coordinator._run_mechanism_loop(state, threading.Event(), harness=None)
+
+    assert len(_events(store, run_id, "path_restarted")) == 1
+    assert len(_events(store, run_id, "mechanism_step_soft_advance")) == 1
+    assert _path(store, run_id) == ["C=C", "odd"]
+    assert state.declared_complete is True
+
+
+def test_last_resort_is_capped_per_path(tmp_path) -> None:
+    proposals = _Proposals(["odd", "odd", "odd2", "odd2"])
+    store, run_id, coordinator, state = _setup(
+        tmp_path, proposals, {"odd": BALANCE_ONLY, "odd2": ("balance_only", ["CCOCC", "[Br-]"])},
+        max_path_restarts=0, max_last_resort_advances=1,
+    )
+    with pytest.raises(_RunPaused):
+        coordinator._run_mechanism_loop(state, threading.Event(), harness=None)
+    assert len(_events(store, run_id, "mechanism_step_soft_advance")) == 1
+    assert _path(store, run_id) == ["odd"]
+
+
+@pytest.mark.parametrize("config", [{"max_last_resort_advances": 0}, {"unattended": False}])
+def test_last_resort_is_off_when_disabled_or_attended(tmp_path, config) -> None:
+    proposals = _Proposals(["CCO", "odd", "odd"])
+    store, run_id, coordinator, state = _setup(
+        tmp_path, proposals, {"CCO": BALANCED_1, "odd": BALANCE_ONLY}, max_path_restarts=0, **config
+    )
+    with pytest.raises(_RunPaused):
+        coordinator._run_mechanism_loop(state, threading.Event(), harness=None)
+    assert not _events(store, run_id, "mechanism_step_soft_advance")
+
+
+def test_last_resort_never_takes_a_candidate_that_fails_another_check(tmp_path) -> None:
+    proposals = _Proposals(["CCO", "dead", "dead"])
+    store, run_id, coordinator, state = _setup(
+        tmp_path, proposals, {"CCO": BALANCED_1, "dead": None}, max_path_restarts=0
+    )
+    with pytest.raises(_RunPaused):
+        coordinator._run_mechanism_loop(state, threading.Event(), harness=None)
+    assert not _events(store, run_id, "mechanism_step_soft_advance")
+
+
+# --- a model or responder outage is not a bad proposal ---
+
+
+def test_two_unanswered_proposals_end_the_run_as_inference_unavailable(tmp_path) -> None:
+    proposals = _Proposals(["CCO", "NO_ANSWER", "NO_ANSWER", "NO_ANSWER"])
+    store, run_id, coordinator, state = _setup(tmp_path, proposals, {"CCO": BALANCED_1}, max_reproposals_per_step=4)
+    coordinator._run_mechanism_loop(state, threading.Event(), harness=None)
+
+    (failed,) = _events(store, run_id, "run_failed")
+    assert failed["reason"] == "inference_unavailable" and failed["step_index"] == 2
+    assert failed["consecutive_unanswered_proposals"] == 2 and "responder failed" in failed["error"]
+    assert len(proposals.guidance) == 3, "one retry, then stop: the reproposal budget is not spent on an outage"
+    assert not _events(store, run_id, "path_restarted")
+    assert store.get_run_row(run_id)["status"] == "failed"
+
+
+def test_one_unanswered_proposal_is_retried(tmp_path) -> None:
+    proposals = _Proposals(["NO_ANSWER", "CCO", "FINAL"])
+    store, run_id, coordinator, state = _setup(tmp_path, proposals, {"CCO": BALANCED_1}, max_reproposals_per_step=4)
+    coordinator._run_mechanism_loop(state, threading.Event(), harness=None)
+
+    assert not _events(store, run_id, "run_failed")
+    assert _path(store, run_id) == ["CCO"] and state.declared_complete is True
