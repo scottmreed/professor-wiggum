@@ -64,6 +64,7 @@ from .core.reaction_type_templates import (
 )
 from .core.chemistry_backend import execute_chemistry_check
 from .core.chemistry_backend import ChemistryBackendConfig, resolve_rdkit_cli_command
+from .core.smirks_repair import explicit_proton_transfer, repair_explicit_hydrogen_counts
 from .core.radical_validation import (
     moves_agree,
     radical_states_match,
@@ -2260,7 +2261,7 @@ def _is_degenerate_intermediate_smiles(smiles: str) -> Tuple[bool, str]:
     text = str(smiles or "").strip()
     if not text:
         return True, "intermediate_empty"
-    if "." in text:
+    if "." in text.split(" |", 1)[0]:
         return True, "intermediate_disconnected_species"
 
     degenerate_exact = {
@@ -2293,11 +2294,57 @@ def _is_degenerate_intermediate_smiles(smiles: str) -> Tuple[bool, str]:
     except Exception:
         return True, "intermediate_invalid_smiles"
 
+    # A species that holds a d-block metal is a real intermediate even with one
+    # heavy atom: a surface or mononuclear hydride ([PdH2], [NiH2]) or the bare
+    # metal a catalytic step returns ([Pd]). Rejecting them stopped every
+    # hydrogenation and transfer-hydrogenolysis run at its first metal step.
+    if any(atom.GetAtomicNum() in _D_BLOCK_ATOMIC_NUMBERS for atom in mol.GetAtoms()):
+        return False, ""
+
     atom_count = int(mol.GetNumAtoms())
     heavy_atoms = sum(1 for atom in mol.GetAtoms() if atom.GetAtomicNum() > 1)
     if atom_count <= 1 or heavy_atoms <= 1:
         return True, "intermediate_degenerate_species"
     return False, ""
+
+
+_D_BLOCK_ATOMIC_NUMBERS = frozenset([*range(21, 31), *range(39, 49), 57, *range(72, 81), 89, *range(104, 113)])
+
+
+def _focal_fragment_of_ion_pair(smiles: str, current_state: Optional[List[str]] = None) -> str:
+    """The fragment of a dotted intermediate that the step makes.
+
+    A step's focal species is often an ion pair (``CC[NH+](CC)CC.[I-]`` after a
+    base takes HI). It is one species to the chemist, so it is reduced to its
+    heaviest fragment that the current state does not already hold (the
+    heaviest fragment when it holds them all) instead of being refused as
+    disconnected. A string without a dot is returned unchanged, and so is a
+    dotted string with no charged fragment: several neutral molecules are not
+    an ion pair and stay refused.
+    """
+    text = str(smiles or "").strip()
+    core = text.split(" |", 1)[0]
+    if "." not in core or Chem is None:
+        return text
+    from mechanistic_agent.species_identity import contains as _species_contains
+
+    scored: List[Tuple[int, int, str]] = []
+    any_charged = False
+    for part in core.split("."):
+        try:
+            mol = Chem.MolFromSmiles(part)
+        except Exception:
+            mol = None
+        if mol is None:
+            return text
+        any_charged = any_charged or any(atom.GetFormalCharge() for atom in mol.GetAtoms())
+        heavy = sum(1 for atom in mol.GetAtoms() if atom.GetAtomicNum() > 1)
+        is_new = 0 if (current_state and _species_contains(list(current_state), part)) else 1
+        scored.append((is_new, heavy, part))
+    if not any_charged:
+        return text
+    scored.sort(key=lambda row: (row[0], row[1]), reverse=True)
+    return scored[0][2]
 
 
 def _validate_reaction_smirks_payload_python(reaction_smirks: Any) -> Tuple[bool, Optional[Dict[str, str]]]:
@@ -5819,6 +5866,9 @@ def propose_intermediates(
     rejection_notes = [
         str(note).strip() for note in (raw_rejection_notes or []) if isinstance(note, str) and str(note).strip()
     ][:6] if isinstance(raw_rejection_notes, list) else []
+    # Set by the coordinator when an unattended run abandoned a path and came back
+    # to this state (second path): one paragraph, shown until this step is accepted.
+    path_restart_note = str(guidance_payload.pop("path_restart_note", "") or "").strip()[:1200]
     rejection_notes_text = ""
     if rejection_notes:
         rejection_notes_text = (
@@ -5892,6 +5942,8 @@ def propose_intermediates(
             "target_atom, electrons=1. Use rad:a>b or et:a>b; add :e1 to bond fishhook notation.\n\n"
         )
 
+    if path_restart_note:
+        human_prompt += path_restart_note + "\n\n"
     if rejection_notes_text:
         human_prompt += rejection_notes_text + "\n\n"
 
@@ -6046,6 +6098,8 @@ def propose_intermediates(
                 )
             if smiles_error:
                 delta_lines.append(f"SMILES VALIDATION ERRORS from the prior attempt:\n{smiles_error}")
+            if path_restart_note:
+                delta_lines.append(path_restart_note)
             if rejection_notes_text:
                 delta_lines.append(rejection_notes_text)
             if final_products_present:
@@ -6402,6 +6456,10 @@ def propose_intermediates(
                     intermediate_diag.get("code") if isinstance(intermediate_diag, dict) else "smiles_parse"
                 )
                 return False, "intermediate_smiles_invalid"
+            focal_intermediate = _focal_fragment_of_ion_pair(canonical_intermediate, list(current_state or []))
+            if focal_intermediate != canonical_intermediate:
+                item["intermediate_ion_pair"] = canonical_intermediate
+                canonical_intermediate = focal_intermediate
             is_degenerate, degenerate_reason = _is_degenerate_intermediate_smiles(canonical_intermediate)
             if is_degenerate:
                 item["chemistry_error_code"] = degenerate_reason
@@ -6472,11 +6530,35 @@ def propose_intermediates(
                     validated_state.append(canonical_species)
                 item["resulting_state"] = validated_state
 
+            # Mechanical notation slips, fixed before anything reads the SMIRKS: a bracket
+            # that double-counts an explicit mapped hydrogen, and a pure proton transfer
+            # drawn with the hydrogen folded (core/smirks_repair.py).
+            hydrogen_fixed, hydrogen_changes = repair_explicit_hydrogen_counts(item.get("reaction_smirks"))
+            if hydrogen_changes:
+                item["reaction_smirks_as_proposed"] = item.get("reaction_smirks")
+                item["reaction_smirks"] = hydrogen_fixed
+                item["smirks_hydrogen_repair"] = hydrogen_changes
+            proton_transfer = explicit_proton_transfer(item.get("reaction_smirks"), item.get("electron_pushes"))
+            if proton_transfer:
+                item.setdefault("reaction_smirks_as_proposed", item.get("reaction_smirks"))
+                item["electron_pushes_as_proposed"] = item.get("electron_pushes")
+                item["reaction_smirks"] = proton_transfer["reaction_smirks"]
+                item["electron_pushes"] = proton_transfer["electron_pushes"]
+                item["proton_transfer_rewrite"] = {
+                    key: proton_transfer[key] for key in ("donor", "acceptor", "hydrogen")
+                }
             repaired, repair_reason = repair_candidate_reaction_smirks(
                 reaction_smirks=item.get("reaction_smirks"),
                 electron_pushes=item.get("electron_pushes"),
             )
             if not repaired:
+                # Keep what was refused, so a rejected proposal can be diagnosed.
+                item["validation_error"] = {
+                    "field": "reaction_smirks",
+                    "code": repair_reason or "reaction_smirks_invalid",
+                    "message": f"reaction_smirks could not be normalised ({repair_reason or 'invalid'})",
+                    "input": str(item.get("reaction_smirks") or "")[:600],
+                }
                 return False, repair_reason or "reaction_smirks_invalid"
             item["reaction_smirks"] = repaired
             if repair_reason:
@@ -6968,6 +7050,11 @@ def propose_intermediates(
             "error": f"LLM call failed: {str(e)}",
             "message": "Using heuristic fallback due to LLM error",
         }
+        if response is None:
+            # No model answered (provider or bridge-responder outage), as opposed to
+            # an answer that could not be used. The coordinator ends the run as
+            # inference_unavailable instead of counting this as a bad proposal.
+            fallback_payload["no_model_response"] = True
         if compaction_notes:
             fallback_payload["prompt_compacted"] = True
             fallback_payload["compaction_warning"] = (
@@ -7103,15 +7190,24 @@ def predict_mechanistic_step(
             deduped.append(token)
         return deduped
 
+    def _intermediate_missing(state: List[str]) -> bool:
+        # Compare on the species key, not the string: the canonical form of a
+        # radical carries a CXSMILES ``|^1:n|`` tag the model's state does not,
+        # and a radical step is not deduped below, so a string test appended a
+        # second copy and broke atom balance.
+        if not predicted_intermediate or predicted_intermediate in state:
+            return False
+        from mechanistic_agent.species_identity import contains as _species_contains
+
+        return not _species_contains(state, str(predicted_intermediate))
+
     resulting: List[str]
     if resulting_state is None:
         resulting = list(current_state)
-        if predicted_intermediate and predicted_intermediate not in resulting:
-            resulting.append(predicted_intermediate)
     else:
         resulting = [str(item) for item in resulting_state]
-        if predicted_intermediate and predicted_intermediate not in resulting:
-            resulting.append(predicted_intermediate)
+    if _intermediate_missing(resulting):
+        resulting.append(predicted_intermediate)
     resulting_state = resulting if radical_step else _dedupe_species(resulting)
 
     visited: set[str] = set(previous_intermediates or [])

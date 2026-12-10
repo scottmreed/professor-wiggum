@@ -161,6 +161,34 @@ def _dropped_spare_equivalents(steps: Sequence[Mapping[str, Any]], pool: Any) ->
     return dropped
 
 
+def _drawn_spare_equivalents(steps: Sequence[Mapping[str, Any]], pool: Any) -> Dict[str, List[int]]:
+    """Pool species that steps drew in as spare equivalents, species -> one step index per copy.
+
+    The step validator passes a step whose only imbalance is whole extra equivalents of a pool
+    species carried intact (``excess_reagent_equivalents`` with a positive count): a second
+    Grignard beside the one that deprotonates N-H. When a later step consumes that equivalent,
+    the net equation holds atoms the starting side never listed. The recorded
+    ``excess_reagent_reconciled`` is used when present; otherwise (quality_v1 audits bare states)
+    it is recomputed, as for dropped spares."""
+    drawn: Dict[str, List[int]] = {}
+    for step in steps:
+        record = step.get("excess_reagent_reconciled")
+        if not (isinstance(record, Mapping) and record.get("species")):
+            if step.get("balance_flag"):
+                continue
+            record = excess_reagent_equivalents(
+                step.get("current_state") or [], step.get("resulting_state") or [], pool
+            )
+        if not record or int(record.get("count") or 0) <= 0:
+            continue
+        try:
+            species = canonical(str(record["species"]))
+        except _InvalidSpecies:
+            continue
+        drawn.setdefault(species, []).extend([int(step.get("step_index") or 0)] * int(record["count"]))
+    return drawn
+
+
 def _has_proton_donor_or_acceptor(pool: Counter) -> bool:
     """True when some species can give or take a proton (O/N with H, a lone pair, or a charge)."""
     for smiles in pool:
@@ -311,6 +339,78 @@ def spare_equivalents_residual(
         return None
 
 
+UBIQUITOUS_ADDITIONS = frozenset({"O", "[OH3+]", "[OH-]", "[H+]"})
+ADDITION_SOURCES = ("pool", "ubiquitous", "invented")
+
+
+def unapplied_products(step: Mapping[str, Any]) -> List[str]:
+    """A step's rescue ``add_products`` that its ``resulting_state`` does not already hold.
+
+    The coordinator merges ``add_products`` into the resulting state before it
+    validates and accepts the step, so counting them again on the right side of
+    the equation counts them twice. Hand-built or older records that kept them
+    apart still get them added."""
+    additions = step.get("rescue_additions") if isinstance(step.get("rescue_additions"), Mapping) else {}
+    added = _species(additions.get("add_products") or [])
+    missing = added - _species(step.get("resulting_state") or [])
+    return sorted(missing.elements())
+
+
+def _alkoxy_group_present(alcohol: str, state: Iterable[str]) -> bool:
+    """True when ``alcohol`` (R-OH) matches an R-O- group already in the state: the
+    alcohol of an ester or ether that is present, or its alkoxide."""
+    mol = _mol(alcohol)
+    if mol is None:
+        return False
+    hydroxyls = [a for a in mol.GetAtoms() if a.GetSymbol() == "O" and a.GetTotalNumHs() == 1
+                 and a.GetDegree() == 1 and a.GetNeighbors()[0].GetSymbol() == "C"
+                 and not a.GetNeighbors()[0].GetIsAromatic()
+                 and all(b.GetBondTypeAsDouble() == 1.0 for b in a.GetNeighbors()[0].GetBonds())]
+    if len(hydroxyls) != 1:
+        return False
+    # The same skeleton with the hydroxyl hydrogen replaced by any heavy atom.
+    query = Chem.RWMol(mol)
+    attach = query.AddAtom(Chem.Atom(0))
+    query.AddBond(hydroxyls[0].GetIdx(), attach, Chem.BondType.SINGLE)
+    pattern = Chem.MolFromSmarts(Chem.MolToSmiles(query).replace("*", "[!#1]"))
+    if pattern is None:
+        return False
+    for token in _tokens(state):
+        other = _mol(token)
+        if other is not None and other.HasSubstructMatch(pattern):
+            return True
+    return False
+
+
+def classify_addition(species: str, pool: Iterable[str], state: Iterable[str]) -> str:
+    """Where a species a rescue added to a step comes from.
+
+    ``pool``: a starting material or conditions reagent, or a conjugate acid/base
+    of one or of a species in the state (a further equivalent).
+    ``ubiquitous``: water, hydronium, hydroxide, a bare proton, or the alcohol of an
+    alkoxy group already in the state.
+    ``invented``: anything else. It is reported, never refused here."""
+    try:
+        key = canonical(species)
+        parent = neutral_parent(species)
+    except _InvalidSpecies:
+        return "invented"
+    if key in UBIQUITOUS_ADDITIONS:
+        return "ubiquitous"
+    known: set = set()
+    for token in list(_tokens(pool)) + list(_tokens(state)):
+        try:
+            known.add(canonical(token))
+            known.add(neutral_parent(token))
+        except _InvalidSpecies:
+            continue
+    if key in known or parent in known:
+        return "pool"
+    if _alkoxy_group_present(species, state):
+        return "ubiquitous"
+    return "invented"
+
+
 def audit_mechanism(
     *,
     starting: Sequence[str],
@@ -319,15 +419,24 @@ def audit_mechanism(
     final_state: Optional[Sequence[str]] = None,
     reagent_pool: Any = None,
     declared_catalysts: Sequence[str] = (),
+    path_complete: bool = True,
 ) -> Dict[str, Any]:
     """``final_state`` defaults to the last step's resulting state (or ``starting``).
-    ``reagent_pool`` (SMILES -> source) defaults to the starting materials."""
+    ``reagent_pool`` (SMILES -> source) defaults to the starting materials.
+
+    ``path_complete=False`` marks the audit of a run that stopped before its
+    mechanism finished: the steps it did accept are still audited, but the
+    grade is at most ``approximate`` and ``targets_reached`` is false, so a
+    failed run can never read as an exact, finished mechanism."""
     if Chem is None:  # pragma: no cover
         return {"schema": AUDIT_SCHEMA, "grade": "unavailable", "error": "RDKit not available"}
     if reagent_pool is None:
         reagent_pool = {smiles: "starting_material" for smiles in starting}
     try:
-        return _audit(starting, targets, steps, final_state, reagent_pool, declared_catalysts)
+        return _audit(
+            starting, targets, steps, final_state, reagent_pool, declared_catalysts,
+            path_complete=path_complete,
+        )
     except _InvalidSpecies as exc:
         return {"schema": AUDIT_SCHEMA, "grade": "invalid_species", "invalid_species": [str(exc)], "balanced": False}
 
@@ -339,6 +448,8 @@ def _audit(
     final_state_override: Optional[Sequence[str]],
     reagent_pool: Any,
     declared_catalysts: Sequence[str] = (),
+    *,
+    path_complete: bool = True,
 ) -> Dict[str, Any]:
     ordered = sorted(steps, key=lambda s: int(s.get("step_index") or 0))
     if final_state_override is not None:
@@ -351,7 +462,7 @@ def _audit(
     for step in ordered:
         additions = step.get("rescue_additions") if isinstance(step.get("rescue_additions"), Mapping) else {}
         added_left += _species(additions.get("add_reactants") or [])
-        added_right += _species(additions.get("add_products") or [])
+        added_right += _species(unapplied_products(step))
 
     left = _species(starting) + added_left
     right = _species(final_state) + added_right
@@ -407,6 +518,27 @@ def _audit(
                 dropped_species.append(item)
                 break
 
+    # Spare equivalents that validated steps drew in and later steps consumed: the
+    # reagent was used in excess, so those copies belong on the starting side. Tried
+    # last, and all or nothing: the copies must close the net equation exactly, or
+    # leave only proton bookkeeping.
+    excess_consumed: List[Dict[str, Any]] = []
+    if not balanced:
+        drawn = _drawn_spare_equivalents(ordered, reagent_pool)
+        if drawn:
+            remainder = dict(net_delta)
+            for species, steps_ in drawn.items():
+                for key, value in composition(species).items():
+                    remainder[key] = remainder.get(key, 0) - value * len(steps_)
+            remainder = {k: v for k, v in remainder.items() if v}
+            if not remainder or (_is_proton_only(remainder) and _has_proton_donor_or_acceptor(left)):
+                balanced = True
+                proton_reconciled = proton_reconciled or bool(remainder)
+                excess_consumed = [
+                    {"species": species, "count": len(steps_), "steps": sorted(set(steps_))}
+                    for species, steps_ in sorted(drawn.items())
+                ]
+
     # Conjugate acid/base pairs left in the residual (e.g. AcO- vs AcOH, H3O+ vs H2O).
     conjugate_pairs: List[Dict[str, str]] = []
     parents_left = {s: neutral_parent(s) for s in residual_left}
@@ -433,7 +565,7 @@ def _audit(
         current = _species(step.get("current_state") or [])
         additions = step.get("rescue_additions") if isinstance(step.get("rescue_additions"), Mapping) else {}
         current += _species(additions.get("add_reactants") or [])
-        resulting = _species(step.get("resulting_state") or []) + _species(additions.get("add_products") or [])
+        resulting = _species(step.get("resulting_state") or []) + _species(unapplied_products(step))
         step_delta = _delta(_composition_of(current), _composition_of(resulting))
         if not balanced:
             resolution = "unresolved"
@@ -462,6 +594,8 @@ def _audit(
     if excess_reagent:
         findings.append({"type": "excess_reagent", "species": excess_reagent["species"],
                          "count": excess_reagent["count"], "net_delta": dict(net_delta)})
+    for item in excess_consumed:
+        findings.append({"type": "excess_reagent", "consumed": True, **item})
 
     # A declared transition-metal catalyst must come back by the end of the path
     # (core/catalysis.py); one that does not leaves the grade approximate.
@@ -471,14 +605,52 @@ def _audit(
 
     if not balanced or regeneration.get("unregenerated"):
         grade = "approximate"
-    elif flags or added_left or added_right or proton_reconciled or excess_reagent or excess_steps or dropped_species:
+    elif (flags or added_left or added_right or proton_reconciled or excess_reagent or excess_steps
+          or excess_consumed or dropped_species):
         grade = "reconciled"
     else:
         grade = "exact"
+    if not path_complete:
+        grade = "approximate"
+        findings.append({"type": "path_incomplete"})
+
+    # Every species a rescue added, where it came from and how the path settled it.
+    # Reporting only: an invented reagent that the path consumes is listed in the net
+    # equation and named in a finding, and the grade rules above are unchanged.
+    pool_species = [smiles for smiles, _source in _pool_items(reagent_pool)] + list(_tokens(starting))
+    ledger: List[Dict[str, Any]] = []
+    for step in ordered:
+        additions = step.get("rescue_additions") if isinstance(step.get("rescue_additions"), Mapping) else {}
+        # Classified against the state before the step: the resulting state holds the
+        # addition's own products (the bisulfate of an added sulfuric acid).
+        state_then = list(step.get("current_state") or [])
+        carried_through = _species(step.get("resulting_state") or [])
+        for side, values in (("reactant", additions.get("add_reactants") or []),
+                             ("product", additions.get("add_products") or [])):
+            for species in sorted(_species(values).elements()):
+                if side == "product":
+                    closed = "released" if species in final_canonical else "consumed"
+                elif species in common:
+                    # Still there after its own step: the step never used it.
+                    closed = "unused" if carried_through.get(species) else "returned"
+                else:
+                    closed = "consumed"
+                ledger.append({
+                    "step_index": int(step.get("step_index") or 0),
+                    "species": species,
+                    "side": side,
+                    "source": classify_addition(species, pool_species, state_then),
+                    "closed": closed,
+                })
+    invented = sorted({e["species"] for e in ledger
+                       if e["side"] == "reactant" and e["source"] == "invented" and e["closed"] == "consumed"})
+    if invented:
+        findings.append({"type": "invented_reagent", "species": invented})
 
     return {
         "schema": AUDIT_SCHEMA,
         "grade": grade,
+        "path_complete": bool(path_complete),
         "balanced": balanced,
         "net_left": dict(sorted(residual_left.items())),
         "net_right": dict(sorted(residual_right.items())),
@@ -486,12 +658,14 @@ def _audit(
         "proton_reconciled": proton_reconciled,
         "excess_reagent_reconciled": excess_reagent,
         "excess_reagent_steps": excess_steps,
+        "excess_equivalents_consumed": excess_consumed,
         "dropped_species": dropped_species,
         "catalysts": catalysts,
         "spectators": spectators,
         "reagents_added": reagents_added,
+        "ledger": ledger,
         "conjugate_pairs": conjugate_pairs,
-        "targets_reached": targets_exact or targets_as_conjugate,
+        "targets_reached": bool(path_complete) and (targets_exact or targets_as_conjugate),
         "targets_as_conjugate": targets_as_conjugate,
         "flags": flags,
         "unresolved_steps": [f["step_index"] for f in flags if f["resolution"] not in RESOLVED],
@@ -549,12 +723,19 @@ def _efficiency_findings(
 
 def chosen_path_from_events(events: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
     """The final accepted path: the last acceptance per step index, dropping steps
-    abandoned by a later backtrack (an acceptance at step k discards steps > k)."""
+    abandoned by a later backtrack (an acceptance at step k discards steps > k) or
+    by a path restart (``path_restarted`` from step k discards steps > k). A path
+    kept over a later one is written to the log again, so it needs no special case."""
     path: Dict[int, Dict[str, Any]] = {}
     for event in sorted(events, key=lambda e: int(e.get("seq") or 0)):
-        if str(event.get("event_type") or "") != "mechanism_step_accepted":
-            continue
+        kind = str(event.get("event_type") or "")
         payload = event.get("payload") if isinstance(event.get("payload"), Mapping) else {}
+        if kind == "path_restarted":
+            for later in [k for k in path if k > int(payload.get("from_step") or 0)]:
+                del path[later]
+            continue
+        if kind != "mechanism_step_accepted":
+            continue
         index = int(payload.get("step_index") or 0)
         for later in [k for k in path if k > index]:
             del path[later]

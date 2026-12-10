@@ -2239,6 +2239,14 @@ def serve(
     )
 
 
+# scripts/bridge_headless_responder.py EXIT_CONFIG (sysexits EX_CONFIG).
+_RESPONDER_EXIT_CONFIG = 78
+
+
+class _ResponderMisconfigured(RuntimeError):
+    """The responder command cannot run as configured; retrying it is pointless."""
+
+
 @app.command(name="bridge-serve")
 def bridge_serve(
     bridge_dir: Optional[str] = typer.Option(
@@ -2364,6 +2372,10 @@ def bridge_serve(
         if proc.returncode != 0:
             # Some CLIs report failures (e.g. usage limits) on stdout, not stderr.
             detail = proc.stderr.strip() or proc.stdout.strip()
+            if proc.returncode == _RESPONDER_EXIT_CONFIG:
+                # The responder cannot run at all (wrong CLI): the same command would
+                # fail the same way, so the request is answered with the error at once.
+                raise _ResponderMisconfigured(f"Responder command is misconfigured: {detail[:500]}")
             raise RuntimeError(f"Responder command exited {proc.returncode}: {detail[:500]}")
         out = proc.stdout.strip()
         if out.startswith("```"):  # tolerate fenced output
@@ -2424,7 +2436,7 @@ def bridge_serve(
                 except Exception as exc:  # noqa: BLE001 - one bad answer must not end the loop
                     attempted = True
                     failures += 1
-                    if failures <= retries:
+                    if failures <= retries and not isinstance(exc, _ResponderMisconfigured):
                         wait = retry_wait * (2 ** (failures - 1))
                         retry_state[req_path.name] = (failures, time.monotonic() + wait)
                         typer.echo(
@@ -3626,6 +3638,19 @@ def _run_hit_step_cap(store: Any, run_id: str) -> bool:
         return False
 
 
+def _run_had_no_model_answer(store: Any, run_id: str) -> bool:
+    """True when the run ended as ``inference_unavailable``: no model answered its proposals
+    (provider or bridge-responder outage), so the case says nothing about the model or harness."""
+    try:
+        return any(
+            str(ev.get("event_type") or "") == "run_failed"
+            and str((ev.get("payload") or {}).get("reason") or "") == "inference_unavailable"
+            for ev in store.list_events(run_id, limit=5000)
+        )
+    except Exception:
+        return False
+
+
 def _format_step_cap_summary(case_ids: Sequence[str], *, total: int, cap: int) -> str:
     line = f"Step cap ({cap}) reached: {len(case_ids)}/{total} cases"
     if case_ids:
@@ -3656,6 +3681,7 @@ def _execute_harness_eval_run(
     planner_metadata: Optional[Dict[str, Any]] = None,
     hide_products: bool = False,
     retry_same_candidate_max: Optional[int] = None,
+    restart_on_poor_audit: bool = False,
 ) -> Dict[str, Any]:
     from mechanistic_agent.scoring import (
         DEFAULT_SCORING_VERSION,
@@ -3675,7 +3701,15 @@ def _execute_harness_eval_run(
         model_family=model_family,
         thinking_level=thinking_level,
         harness_bundle_hash=hashes.get("prompt_bundle_hash", ""),
-        metadata=({**(planner_metadata or {}), "products_hidden": True} if hide_products else planner_metadata),
+        metadata=(
+            {
+                **(planner_metadata or {}),
+                **({"products_hidden": True} if hide_products else {}),
+                **({"restart_on_poor_audit": True} if restart_on_poor_audit else {}),
+            }
+            if hide_products or restart_on_poor_audit
+            else planner_metadata
+        ),
         status="running",
     )
 
@@ -3713,6 +3747,7 @@ def _execute_harness_eval_run(
     backend_fallback_cases = 0
     backend_error_counts: Dict[str, int] = {}
     step_cap_case_ids: List[str] = []
+    no_answer_case_ids: List[str] = []
 
     for case in selected:
         case_id = str(case.get("case_id") or "")
@@ -3764,11 +3799,14 @@ def _execute_harness_eval_run(
                     "runtime_trace_enabled": trace_runtime,
                     "runtime_trace_label": case_id,
                     "hide_products": hide_products,
+                    # An eval case is never resumed: a dead end backtracks or restarts.
+                    "unattended": True,
                     **(
                         {"retry_same_candidate_max": int(retry_same_candidate_max)}
                         if retry_same_candidate_max is not None
                         else {}
                     ),
+                    **({"restart_on_poor_audit": True} if restart_on_poor_audit else {}),
                 },
                 **hashes,
             )
@@ -3827,6 +3865,9 @@ def _execute_harness_eval_run(
             if _run_hit_step_cap(store, run_id):
                 summary["step_cap_reached"] = True
                 step_cap_case_ids.append(case_id)
+            if _run_had_no_model_answer(store, run_id):
+                summary["inference_unavailable"] = True
+                no_answer_case_ids.append(case_id)
             chemistry = summary.get("chemistry_backend") if isinstance(summary.get("chemistry_backend"), dict) else {}
             if chemistry:
                 used_counts = chemistry.get("backend_used_counts")
@@ -3902,6 +3943,14 @@ def _execute_harness_eval_run(
         _echo_quality_summary(f"Quality rubric (harness eval) — {model_name}, thinking={thinking_level or 'default'}", all_quality)
     if not json_output:
         typer.echo(_format_step_cap_summary(step_cap_case_ids, total=completed + failed, cap=max_steps))
+    if no_answer_case_ids:
+        # Printed in --json mode too (stderr): these cases must be rerun, not scored.
+        typer.echo(
+            f"WARNING no model answer (inference_unavailable): {len(no_answer_case_ids)}/{completed + failed} "
+            f"cases — rerun them; they say nothing about the model or harness: "
+            + ", ".join(no_answer_case_ids[:20]),
+            err=True,
+        )
 
     result_obj = {
         "eval_run_id": eval_run_id,
@@ -3922,6 +3971,7 @@ def _execute_harness_eval_run(
         "planner_metadata": planner_metadata or {},
         "quality": summarize_quality(all_quality) if all_quality else None,
         "step_cap_reached": {"cap": max_steps, "count": len(step_cap_case_ids), "case_ids": list(step_cap_case_ids)},
+        "inference_unavailable": {"count": len(no_answer_case_ids), "case_ids": list(no_answer_case_ids)},
     }
     if json_output:
         typer.echo(json.dumps(result_obj, indent=2))
@@ -4079,6 +4129,14 @@ def eval_cmd(
         min=1,
         help="Retries per rejected candidate (default: the harness decides — run_config_defaults, then loop_module.max_retries_per_candidate)",
     ),
+    restart_on_poor_audit: bool = typer.Option(
+        False,
+        "--restart-on-poor-audit",
+        help=(
+            "Experiment (with --hide-products): give a finished path whose overall equation does not "
+            "balance one restart and keep the better-graded path; recorded in the eval run's metadata"
+        ),
+    ),
     chemistry_backend: str = typer.Option(
         "auto",
         "--chemistry-backend",
@@ -4177,6 +4235,7 @@ def eval_cmd(
     retry_same_candidate_max = _unwrap_option(retry_same_candidate_max)
     if retry_same_candidate_max is not None:
         retry_same_candidate_max = max(1, int(retry_same_candidate_max))
+    restart_on_poor_audit = bool(_unwrap_option(restart_on_poor_audit, False))
     chemistry_backend = str(_unwrap_option(chemistry_backend, "auto") or "auto").strip().lower()
     rdkit_cli_command = _unwrap_option(rdkit_cli_command)
     chemistry_backend_parity = bool(_unwrap_option(chemistry_backend_parity, False))
@@ -4358,6 +4417,7 @@ def eval_cmd(
                 max_steps=max_steps,
                 max_runtime=max_runtime,
                 retry_same_candidate_max=retry_same_candidate_max,
+                restart_on_poor_audit=restart_on_poor_audit,
                 chemistry_backend=chemistry_backend,
                 rdkit_cli_command=rdkit_cli_command,
                 chemistry_backend_parity=chemistry_backend_parity,
@@ -4414,6 +4474,7 @@ def eval_cmd(
                 max_steps=max_steps,
                 max_runtime=max_runtime,
                 retry_same_candidate_max=retry_same_candidate_max,
+                restart_on_poor_audit=restart_on_poor_audit,
                 chemistry_backend=chemistry_backend,
                 rdkit_cli_command=rdkit_cli_command,
                 chemistry_backend_parity=chemistry_backend_parity,
@@ -4543,6 +4604,7 @@ def eval_cmd(
         max_steps=max_steps,
         max_runtime=max_runtime,
         retry_same_candidate_max=retry_same_candidate_max,
+        restart_on_poor_audit=restart_on_poor_audit,
         chemistry_backend=chemistry_backend,
         rdkit_cli_command=rdkit_cli_command,
         chemistry_backend_parity=chemistry_backend_parity,

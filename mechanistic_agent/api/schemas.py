@@ -71,6 +71,9 @@ class CreateRunRequest(BaseModel):
     # No-product mode: products may be empty (the model predicts them); any products given are
     # kept on the run for later scoring but never shown to the model.
     hide_products: bool = False
+    # No one will resume this run: at a dead end take a stored alternative or restart
+    # the path instead of pausing (RunConfig.unattended).
+    unattended: bool = False
 
 
 class CreateRunResponse(BaseModel):

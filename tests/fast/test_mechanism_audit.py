@@ -328,3 +328,89 @@ def test_dropped_spare_equivalent_of_a_heavy_reagent_is_still_a_deficit() -> Non
     audit = audit_mechanism(starting=[TFA, TFA, BOC], targets=[AMINE], steps=[step1, step2])
     assert audit["grade"] == "approximate"
     assert audit["dropped_species"] == []
+
+
+def test_incomplete_path_is_never_exact_or_reached() -> None:
+    steps = [_step(1, ["CCO", "[H+]"], ["CC[OH2+]"])]
+    complete = audit_mechanism(starting=["CCO", "[H+]"], targets=[], steps=steps)
+    stopped = audit_mechanism(
+        starting=["CCO", "[H+]"], targets=[], steps=steps, path_complete=False
+    )
+    assert complete["path_complete"] is True
+    assert complete["grade"] == "exact"
+    # With hidden products the target set is empty, so "reached" used to be vacuously true.
+    assert stopped["path_complete"] is False
+    assert stopped["targets_reached"] is False
+    assert stopped["grade"] == "approximate"
+    assert {"type": "path_incomplete"} in stopped["findings"]
+
+
+# --- a spare equivalent that a validated step drew in and a later step consumed ---
+
+ALDEHYDE, METHANOL = "CC=O", "CO"
+HEMIACETAL, ACETAL = "CC(O)OC", "CC(OC)OC"
+
+
+def _acetal_steps(*, record: bool, last=None):
+    first = _step(1, [ALDEHYDE, METHANOL], [HEMIACETAL, METHANOL])
+    if record:
+        first["excess_reagent_reconciled"] = {"species": METHANOL, "count": 1, "source": "starting_material"}
+    return [first, _step(2, [HEMIACETAL, METHANOL], last or [ACETAL, "O"])]
+
+
+def test_spare_equivalent_consumed_by_a_later_step_is_reconciled() -> None:
+    # One methanol is listed, the acetal needs two: the validator passed step 1 with the
+    # second one as an excess equivalent, and step 2 used it up.
+    audit = audit_mechanism(starting=[ALDEHYDE, METHANOL], targets=[ACETAL], steps=_acetal_steps(record=True),
+                            reagent_pool=[ALDEHYDE, METHANOL])
+    assert audit["net_delta"] == {"C": 1, "H": 4, "O": 1}
+    assert audit["balanced"] is True and audit["grade"] == "reconciled"
+    assert audit["excess_equivalents_consumed"] == [{"species": METHANOL, "count": 1, "steps": [1]}]
+    assert {"type": "excess_reagent", "consumed": True, "species": METHANOL, "count": 1, "steps": [1]} in audit["findings"]
+
+
+def test_consumed_spare_equivalent_is_recomputed_from_bare_states_given_the_pool() -> None:
+    audit = audit_mechanism(starting=[ALDEHYDE, METHANOL], targets=[ACETAL], steps=_acetal_steps(record=False),
+                            reagent_pool=[ALDEHYDE, METHANOL])
+    assert audit["grade"] == "reconciled"
+    assert audit["excess_equivalents_consumed"] == [{"species": METHANOL, "count": 1, "steps": [1]}]
+
+
+def test_consumed_spare_equivalent_must_be_a_pool_species() -> None:
+    # No record, and methanol is not in the pool: the second copy is conjured, not excess.
+    audit = audit_mechanism(starting=[ALDEHYDE, METHANOL], targets=[ACETAL], steps=_acetal_steps(record=False),
+                            reagent_pool=[ALDEHYDE])
+    assert audit["balanced"] is False and audit["grade"] == "approximate"
+    assert audit["excess_equivalents_consumed"] == []
+
+
+def test_spare_equivalents_that_do_not_close_the_equation_change_nothing() -> None:
+    # The second methanol is credited only when it accounts for the whole residual: a
+    # carbon from nowhere is still there after it.
+    audit = audit_mechanism(starting=[ALDEHYDE, METHANOL], targets=["CC(OC)OCC"],
+                            steps=_acetal_steps(record=True, last=["CC(OC)OCC", "O"]),
+                            reagent_pool=[ALDEHYDE, METHANOL])
+    assert audit["balanced"] is False and audit["grade"] == "approximate"
+    assert audit["excess_equivalents_consumed"] == []
+
+
+def test_spare_equivalent_drawn_before_the_listed_copy_is_used_is_reconciled() -> None:
+    # Two methanols took part and one is left: the listed copy cancels as a spectator, so
+    # the net-level rule (which wants the excess intact in the residual) cannot see it.
+    steps = [_step(1, [ALDEHYDE, METHANOL], [HEMIACETAL, METHANOL])]
+    steps[0]["excess_reagent_reconciled"] = {"species": METHANOL, "count": 1, "source": "starting_material"}
+    audit = audit_mechanism(starting=[ALDEHYDE, METHANOL], targets=[HEMIACETAL], steps=steps,
+                            reagent_pool=[ALDEHYDE, METHANOL])
+    assert audit["grade"] == "reconciled"
+    assert audit["excess_reagent_reconciled"] is None
+    assert audit["excess_equivalents_consumed"] == [{"species": METHANOL, "count": 1, "steps": [1]}]
+
+
+def test_extra_equivalent_left_intact_is_still_the_net_level_excess() -> None:
+    # Unchanged: TFA as the solvent, a second molecule carried to the end.
+    tfa = "OC(=O)C(F)(F)F"
+    steps = [_step(1, ["CCN", tfa], ["CC[NH3+]", "[O-]C(=O)C(F)(F)F", tfa])]
+    audit = audit_mechanism(starting=["CCN", tfa], targets=["CC[NH3+]"], steps=steps, reagent_pool=["CCN", tfa])
+    assert audit["grade"] == "reconciled"
+    assert audit["excess_reagent_reconciled"]["species"] == audit["findings"][-1]["species"]
+    assert audit["excess_equivalents_consumed"] == []

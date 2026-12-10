@@ -846,10 +846,44 @@ class RunConfig:
     # same step (thread forked to the last accepted step) with one error note per
     # rejected candidate, up to max_reproposals_per_step, before pausing.
     reproposal_on_retry_exhausted: bool = True
+    # Nobody resumes a paused eval, bridge or embedded run. With unattended=True a
+    # dead end takes a stored alternative, then restarts the path from the start of
+    # the loop (up to max_path_restarts times), instead of pausing or failing at
+    # once (coordinator "second path"). Interactive runs keep the pause.
+    unattended: bool = False
+    max_path_restarts: int = 1
+    # When no alternative and no restart is left, an unattended run accepts a
+    # candidate whose only failed check is atom balance as a flagged step, whatever
+    # balance_mode says, so the path can finish and the audit can settle or report
+    # the flag. At most this many per path; 0 turns it off.
+    max_last_resort_advances: int = 2
+    # Products hidden only: also restart a path the model declared finished when
+    # its overall equation does not balance, and keep the better-graded path. Off
+    # by default, on for experiments (main.py eval --restart-on-poor-audit). On the
+    # stored CbyD dev100 harness runs 14 of 86 finished paths met the condition, 7
+    # of them with the correct product; the audit now credits excess equivalents
+    # that a later step consumed, which resolves 9 of the 14, including all 7.
+    restart_on_poor_audit: bool = False
+    # Each path gets max_runtime_seconds; this bounds the whole run. None = twice that.
+    max_total_runtime_seconds: Optional[float] = None
     # Before validation, carry current-state species that the SMIRKS does not
     # touch and the model dropped from resulting_state, when that alone makes
     # the step heavy-atom balanced (core/spectators.py).
     spectator_carry_enabled: bool = True
+    # Restore stereo descriptors the model dropped from atoms a step does not
+    # touch (core/stereo_carry.py). It never rejects a step. Off here, on in the
+    # ``threaded_unified`` harness defaults since 2026-12-08. An offline replay of
+    # the stored CbyD dev100 harness runs restores something in few steps and
+    # changes no final product, but that is a floor: a replay cannot pass the
+    # restored stereo on to later steps, which were recorded without it. A drop
+    # is reported as ``stereo_dropped`` either way.
+    stereo_carry_enabled: bool = False
+    # On the first proposal round of a step, reject a candidate that draws its
+    # result with no stereo at all, or whose SMIRKS reacts a whole species the
+    # reaction does not have, and say so in the next proposal. Later rounds
+    # accept and only report (``notation_check``), so the cost is at most one
+    # extra proposal per step (Coordinator._notation_checks).
+    notation_gate_enabled: bool = True
     candidate_rescue_enabled: bool = True
     step_mapping_enabled: bool = True
     arrow_push_annotation_enabled: bool = True
@@ -1102,6 +1136,13 @@ class RunState:
     branch_points: List[BranchPoint] = field(default_factory=list)
     failed_paths: List[FailedPath] = field(default_factory=list)
     pending_resume_candidate: Optional["BranchCandidate"] = None
+    # Set with pending_resume_candidate when the coordinator took the alternative
+    # itself (unattended run): the note for the model and the alternatives left.
+    pending_resume_meta: Optional[Dict[str, Any]] = None
+    # Second path (unattended runs): restarts used, and the best earlier path
+    # (accepted-step payloads plus its audit summary) kept for comparison.
+    path_restarts: int = 0
+    best_path: Optional[Dict[str, Any]] = None
     latest_step_mapping: Optional[Dict[str, Any]] = None
     reaction_type_selection: Optional[Dict[str, Any]] = None
     template_guidance_state: Optional[TemplateGuidanceState] = None

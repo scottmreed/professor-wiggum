@@ -4,6 +4,13 @@ Bond entries count both bonding electrons once; atom entries are nonbonding
 valence electrons. Hydrogens folded into bracket atoms must remain unchanged:
 transferred hydrogens must be explicit mapped atoms. This is an electron
 bookkeeping check, not a spin, kinetics, or excitation-state model.
+
+Metals (s-block, d-block, lanthanides) are counted too, so a dissolving-metal
+or low-valent-metal electron transfer (Li, Na, Zn, Ti, Sm) can be checked. A
+metal's nonbonding electrons are its outer electrons minus charge and bonds,
+and all of them may leave one at a time or as a pair: RDKit assigns no radical
+count to ``[Zn]`` or ``[Ti]``, so the main-group radical/lone-pair split does
+not apply to them.
 """
 from collections import Counter
 from typing import Iterable
@@ -23,15 +30,19 @@ def _inventory(side):
         idx = atom.GetAtomMapNum()
         if idx <= 0 or idx in atoms:
             raise ValueError("Radical validation requires unique positive maps for every atom")
-        if atom.GetAtomicNum() not in {1, 5, 6, 7, 8, 9, 14, 15, 16, 17, 35, 53}:
-            raise ValueError("Radical electron inventory currently supports main-group organic atoms only")
+        number = atom.GetAtomicNum()
+        metal = number in _INVENTORY_METALS
+        if not metal and number not in _INVENTORY_MAIN_GROUP:
+            raise ValueError(f"Radical electron inventory does not support element {atom.GetSymbol()}")
         hydrogens = atom.GetTotalNumHs()
-        valence = Chem.GetPeriodicTable().GetNOuterElecs(atom.GetAtomicNum())
+        valence = Chem.GetPeriodicTable().GetNOuterElecs(number)
         bonded = sum(b.GetBondTypeAsDouble() for b in atom.GetBonds()) + hydrogens
         nb = valence - atom.GetFormalCharge() - bonded
-        if nb < 0 or nb != int(nb) or nb < atom.GetNumRadicalElectrons():
+        if nb < 0 or nb != int(nb) or (not metal and nb < atom.GetNumRadicalElectrons()):
             raise ValueError("Invalid nonbonding electron inventory")
-        atoms[idx] = (atom.GetAtomicNum(), atom.GetIsotope(), hydrogens, atom.GetNumRadicalElectrons())
+        # Fourth entry: how many nonbonding electrons may leave one at a time.
+        radicals = int(nb) if metal else atom.GetNumRadicalElectrons()
+        atoms[idx] = (number, atom.GetIsotope(), hydrogens, radicals, metal)
         nonbonding[idx] = int(nb)
     for bond in mol.GetBonds():
         pair = tuple(sorted((bond.GetBeginAtom().GetAtomMapNum(), bond.GetEndAtom().GetAtomMapNum())))
@@ -39,15 +50,20 @@ def _inventory(side):
     return atoms, bonds, nonbonding
 
 
+# d-block metals (groups 3-12, with La and Ac as the group-3 heads).
+_D_BLOCK = frozenset([*range(21, 31), *range(39, 49), 57, *range(72, 81), 89, *range(104, 113)])
+
+# Elements the electron inventory counts. Main-group atoms follow RDKit's
+# radical count; metals (s-block, d-block, lanthanides) are counted by their
+# nonbonding electrons alone.
+_INVENTORY_MAIN_GROUP = frozenset({1, 5, 6, 7, 8, 9, 13, 14, 15, 16, 17, 31, 32, 33, 34, 35, 49, 50, 51, 52, 53, 82, 83})
+_INVENTORY_METALS = frozenset({3, 4, 11, 12, 19, 20, 37, 38, 55, 56, *range(57, 72)}) | _D_BLOCK
+
 # Atoms whose radical electrons mark a genuinely radical state. Hydrogen and
 # metal atoms are excluded: ``[H]``, ``[Na]``, ``[Cu]`` in a pair-arrow step
 # are almost always a proton or a counter-ion drawn without charge, and are
 # not open-shell organic intermediates.
 _RADICAL_STATE_ELEMENTS = {5, 6, 7, 8, 9, 14, 15, 16, 17, 34, 35, 53}
-
-# d-block metals (groups 3-12, with La and Ac as the group-3 heads).
-_D_BLOCK = frozenset([*range(21, 31), *range(39, 49), 57, *range(72, 81), 89, *range(104, 113)])
-
 
 def _is_metal_bound(atom) -> bool:
     """Whether ``atom`` is bonded directly to a d-block metal.
@@ -274,7 +290,7 @@ def validate_radical_moves(reaction_smirks: str, moves: Iterable[MechanismMove])
             raise ValueError("Nonbonding source electron capacity exceeded")
         if any(n > la[k][3] for k, n in spent_radicals.items()):
             raise ValueError("Radical source electron capacity exceeded")
-        if any(n > ln[k] - la[k][3] for k, n in spent_pairs.items()):
+        if any(n > (ln[k] if la[k][4] else ln[k] - la[k][3]) for k, n in spent_pairs.items()):
             raise ValueError("Lone-pair source electron capacity exceeded")
         if any(n > lb[k] for k, n in spent_bonds.items()) or any(n > lb[k] - 2 for k, n in spent_pi.items()) or any(n > 2 for n in spent_sigma.values()):
             raise ValueError("Bond source electron capacity exceeded")

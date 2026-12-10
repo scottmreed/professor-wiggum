@@ -163,3 +163,13 @@ def test_catalysts_over_the_arrow_join_the_pool_with_their_role(tmp_path: Path) 
                            "products": ["C(#Cc1ccccc1)c1ccccc1"], "model": "gpt-4o"})
     plain_state = rt.coordinator._build_state(rt.store.get_run_row(plain))
     assert plain_state.run_config.max_steps == 14 and "catalysts" not in rt.store.get_run_row(plain)["input_payload"]
+
+
+def test_embedded_runs_are_unattended_unless_the_host_says_otherwise(tmp_path: Path) -> None:
+    # execute() returns a final status and nothing resumes a pause, so a dead end
+    # backtracks or restarts (RunConfig.unattended).
+    rt = _runtime(tmp_path, [])
+    default = rt.create_run(dict(SN2_REQUEST))
+    assert rt.store.get_run_row(default)["config"].get("unattended") is True
+    attended = rt.create_run(dict(SN2_REQUEST, unattended=False))
+    assert not rt.store.get_run_row(attended)["config"].get("unattended")

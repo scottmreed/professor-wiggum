@@ -403,15 +403,15 @@ def mapping_component_v2(
 
 
 def extract_accepted_path(snapshot: Mapping[str, Any]) -> List[Dict[str, Any]]:
-    """Extract accepted mechanism pathway from events; fallback to synthesis rows."""
-    events = list(snapshot.get("events") or [])
-    events.sort(key=lambda item: int(item.get("seq") or 0))
+    """Extract accepted mechanism pathway from events; fallback to synthesis rows.
+
+    The pathway is the one the run ended on: steps dropped by a backtrack or a path
+    restart are not part of it (``mechanism_audit.chosen_path_from_events``). A log
+    with one acceptance per step reads exactly as before."""
+    from mechanistic_agent.core.mechanism_audit import chosen_path_from_events
 
     accepted: List[Dict[str, Any]] = []
-    for event in events:
-        if str(event.get("event_type") or "") != "mechanism_step_accepted":
-            continue
-        payload = event.get("payload") or {}
+    for payload in chosen_path_from_events(list(snapshot.get("events") or [])):
         accepted.append(
             {
                 "step_index": int(payload.get("step_index") or 0),

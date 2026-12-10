@@ -70,6 +70,8 @@ def build_observatory(
     abandoned: List[str] = []
     branch_points: List[Dict[str, Any]] = []
     backtracks: List[Dict[str, Any]] = []
+    path_restarts: List[Dict[str, Any]] = []
+    path_selected: Optional[Dict[str, Any]] = None
     failed_paths: List[Dict[str, Any]] = []
     latest_proposal_provenance: Dict[int, Dict[str, Any]] = {}  # attempt -> provenance
     open_steps: Dict[str, Dict[str, Any]] = {}
@@ -225,6 +227,8 @@ def build_observatory(
             entry = _ensure_candidate(cid, step_index=step_number, rank=payload.get("candidate_rank"),
                                       smiles=payload.get("predicted_intermediate"), resulting=payload.get("resulting_state"))
             entry["status"] = "accepted"
+            if cid in abandoned:  # a path kept over a later one is accepted again
+                abandoned.remove(cid)
             entry["resulting_state"] = _species(payload.get("resulting_state")) or entry["resulting_state"]
             state = states[entry["state_id"]]
             state["species"] = list(entry["resulting_state"])
@@ -290,6 +294,23 @@ def build_observatory(
                 dropped = accepted_path.pop()
                 _mark_abandoned(candidates, states, abandoned, dropped["candidate_id"])
             current_state_id = accepted_path[-1]["to_state_id"] if accepted_path else INITIAL_STATE_ID
+        elif kind == "path_restarted":
+            # An unattended run abandoned its path and went back to step ``from_step``.
+            from_step = int(payload.get("from_step") or 0)
+            path_restarts.append({
+                "seq": seq,
+                "from_step": from_step,
+                "reason": payload.get("reason"),
+                "restart_count": payload.get("restart_count"),
+                "dead_end_step": payload.get("dead_end_step"),
+                "steps_abandoned": payload.get("steps_abandoned"),
+            })
+            while accepted_path and accepted_path[-1]["step_index"] > from_step:
+                dropped = accepted_path.pop()
+                _mark_abandoned(candidates, states, abandoned, dropped["candidate_id"])
+            current_state_id = accepted_path[-1]["to_state_id"] if accepted_path else INITIAL_STATE_ID
+        elif kind == "path_selected":
+            path_selected = dict(payload)
         elif kind in {"run_completed", "target_products_detected"}:
             completed = True
         elif kind == "mechanism_audit":
@@ -311,6 +332,8 @@ def build_observatory(
         "candidate_sets": candidate_sets,
         "branch_points": branch_points,
         "backtracks": backtracks,
+        "path_restarts": path_restarts,
+        "path_selected": path_selected,
         "failed_paths": failed_paths,
         "abandoned_candidate_ids": abandoned,
         "unvalidated_step_count": sum(1 for s in accepted_path if not s["validation_passed"]),
