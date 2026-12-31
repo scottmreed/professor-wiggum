@@ -287,6 +287,7 @@ class RunCoordinator:
                 True,
             ),
             unattended=self._coerce_bool(config.get("unattended", False), False),
+            zero_data_retention=self._coerce_bool(config.get("zero_data_retention", False), False),
             max_path_restarts=max(0, self._coerce_int(config.get("max_path_restarts", 1), 1)),
             restart_on_poor_audit=self._coerce_bool(config.get("restart_on_poor_audit", False), False),
             max_last_resort_advances=max(0, self._coerce_int(config.get("max_last_resort_advances", 2), 2)),
@@ -6005,7 +6006,7 @@ class RunCoordinator:
 
         results: List[Tuple[int, Optional["StepResult"]]] = []
         with ThreadPoolExecutor(max_workers=agent_count) as pool:
-            futures = {pool.submit(_call_agent, i): i for i in range(agent_count)}
+            futures = {pool.submit(model_context.carry_zero_data_retention(_call_agent), i): i for i in range(agent_count)}
             for f in as_completed(futures):
                 results.append(f.result())
 
@@ -6111,7 +6112,7 @@ class RunCoordinator:
             round_results: List[Tuple[int, Optional["StepResult"]]] = []
             with ThreadPoolExecutor(max_workers=agent_count) as pool:
                 futures = {
-                    pool.submit(_call, i, peer_summaries): i
+                    pool.submit(model_context.carry_zero_data_retention(_call), i, peer_summaries): i
                     for i in range(agent_count)
                 }
                 for f in as_completed(futures):
@@ -8192,6 +8193,7 @@ class RunCoordinator:
             reasoning_level=state.run_config.reasoning_level,
             api_keys=state.run_config.api_keys,
             few_shot_policies=harness.few_shot_policies_by_call(),
+            zero_data_retention=state.run_config.zero_data_retention,
         )
 
         prior_status = str(run_row.get("status") or "pending")

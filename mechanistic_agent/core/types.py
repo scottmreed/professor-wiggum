@@ -851,6 +851,9 @@ class RunConfig:
     # the loop (up to max_path_restarts times), instead of pausing or failing at
     # once (coordinator "second path"). Interactive runs keep the pause.
     unattended: bool = False
+    # Provider calls may only use OpenRouter zero-data-retention endpoints; any other
+    # route, fallback models included, is refused (llm.ZeroDataRetentionError).
+    zero_data_retention: bool = False
     max_path_restarts: int = 1
     # When no alternative and no restart is left, an unattended run accepts a
     # candidate whose only failed check is atom balance as a flagged step, whatever

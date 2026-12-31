@@ -434,6 +434,7 @@ class JevDecisionClient:
         transport: Optional[Transport] = None,
         clock: Callable[[], float] = time.perf_counter,
         title: str = "mechanistic-agent",
+        provider_preferences: Optional[Mapping[str, Any]] = None,
     ) -> None:
         self.model, spec = _resolve_decision_spec(model)
         self.spec = spec
@@ -446,6 +447,8 @@ class JevDecisionClient:
         self._transport = transport or urllib_transport
         self._clock = clock
         self._title = title
+        # OpenRouter routing (e.g. ``{"zdr": True}``), sent as the request's ``provider`` object.
+        self.provider_preferences = dict(provider_preferences or {})
 
     # -- convenience wrappers --------------------------------------------
     def choice(self, state: Any, key: str, instructions: str, options: Mapping[str, str]) -> DecisionRecord:
@@ -475,7 +478,10 @@ class JevDecisionClient:
             raise ValueError(f"duplicate question keys: {keys}")
         for question in questions:
             validate_question(question, self.limits)
-        return encode_request(self.api_model_id, state, questions)
+        payload = encode_request(self.api_model_id, state, questions)
+        if self.provider_preferences:
+            payload["provider"] = dict(self.provider_preferences)
+        return payload
 
     def _records(self, questions: Sequence[DecisionQuestion], **common: Any) -> Dict[str, DecisionRecord]:
         return {

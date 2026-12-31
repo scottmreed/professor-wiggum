@@ -74,6 +74,9 @@ class CreateRunRequest(BaseModel):
     # No one will resume this run: at a dead end take a stored alternative or restart
     # the path instead of pausing (RunConfig.unattended).
     unattended: bool = False
+    # Restrict every provider call of the run to OpenRouter zero-data-retention endpoints
+    # and refuse any other route. A host can test for this field before relying on it.
+    zero_data_retention: bool = False
 
 
 class CreateRunResponse(BaseModel):

@@ -18,6 +18,19 @@ except ImportError:  # pragma: no cover - fallback handled at runtime
     Anthropic = None  # type: ignore[assignment]
 
 _OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+# OpenRouter ``provider`` routing for runs that ask for zero data retention.
+_ZDR_CHAT_PROVIDER = {"zdr": True, "data_collection": "deny", "allow_fallbacks": False}
+_ZDR_DECISION_PROVIDER = {"zdr": True}
+
+
+class ZeroDataRetentionError(RuntimeError):
+    """The run needs zero data retention and this model has no route that provides it."""
+
+
+def _zero_data_retention() -> bool:
+    from .core.model_context import zero_data_retention
+
+    return zero_data_retention()
 
 
 def is_gemini_model(model_name: Optional[str]) -> bool:
@@ -215,6 +228,8 @@ class _SimpleMessage:
 
 
 class _OpenAIChatAdapter:
+    _provider: Dict[str, Any] = {}  # OpenRouter provider routing; empty sends none
+
     def __init__(
         self,
         *,
@@ -224,6 +239,7 @@ class _OpenAIChatAdapter:
         model_kwargs: Optional[Dict[str, Any]],
         api_key: str,
         base_url: Optional[str] = None,
+        provider: Optional[Dict[str, Any]] = None,
     ) -> None:
         if OpenAI is None:
             raise RuntimeError("OpenAI runtime unavailable. Install `openai`.")
@@ -231,6 +247,7 @@ class _OpenAIChatAdapter:
         self._temperature = temperature
         self._timeout = timeout
         self._model_kwargs = model_kwargs or {}
+        self._provider = dict(provider or {})
         client_kwargs: Dict[str, Any] = {"api_key": api_key}
         if base_url:
             client_kwargs["base_url"] = base_url
@@ -245,6 +262,14 @@ class _OpenAIChatAdapter:
         tool_choice: Any = None,
     ) -> Any:
         return invoke_with_tool_push(self, messages, config, tools=tools, tool_choice=tool_choice)
+
+    def _create(self, params: Dict[str, Any]) -> Any:
+        """Send one request, with the provider routing applied over anything the caller set."""
+        if self._provider:
+            extra_body = dict(params.get("extra_body") or {})
+            extra_body["provider"] = {**dict(extra_body.get("provider") or {}), **self._provider}
+            params = {**params, "extra_body": extra_body}
+        return self._client.chat.completions.create(**params, timeout=self._timeout)
 
     def _invoke_once(
         self,
@@ -265,7 +290,7 @@ class _OpenAIChatAdapter:
         if tool_choice is not None:
             params["tool_choice"] = tool_choice
         try:
-            response = self._client.chat.completions.create(**params, timeout=self._timeout)
+            response = self._create(params)
         except TypeError as exc:
             # OpenAI SDK validates top-level kwargs. OpenRouter-specific controls
             # (e.g. `thinking`, `effort`) must be forwarded via extra_body.
@@ -277,7 +302,7 @@ class _OpenAIChatAdapter:
             extra_body = dict(retry_params.get("extra_body") or {})
             extra_body.update(self._model_kwargs)
             retry_params["extra_body"] = extra_body
-            response = self._client.chat.completions.create(**retry_params, timeout=self._timeout)
+            response = self._create(retry_params)
         msg = response.choices[0].message
         text = msg.content or ""
         raw_tool_calls = []
@@ -896,6 +921,13 @@ def _build_chat_model(
             "mechanistic_agent.llm.get_decision_model() instead."
         )
 
+    zero_data_retention = _zero_data_retention()
+    if zero_data_retention and (is_gemini_model(model_name) or not is_openrouter_model(model_name)):
+        raise ZeroDataRetentionError(
+            f"Model '{model_name}' is not routed through OpenRouter, so this run cannot use it: "
+            "the run requires zero data retention."
+        )
+
     if is_agent_bridge_model(model_name):
         from .agent_bridge import AgentBridgeAdapter
 
@@ -932,6 +964,7 @@ def _build_chat_model(
             model_kwargs=model_kwargs,
             api_key=api_key,
             base_url=_OPENROUTER_BASE_URL,
+            provider=_ZDR_CHAT_PROVIDER if zero_data_retention else None,
         )
 
     if is_anthropic_model(model_name):
@@ -996,6 +1029,8 @@ def get_decision_model(
         kwargs["timeout"] = float(timeout)
     if transport is not None:
         kwargs["transport"] = transport
+    if _zero_data_retention():
+        kwargs["provider_preferences"] = _ZDR_DECISION_PROVIDER
     return JevDecisionClient(name, **kwargs)
 
 

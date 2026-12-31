@@ -8,7 +8,7 @@ nothing is set) so that model selection actually propagates to LLM calls.
 from __future__ import annotations
 
 import threading
-from typing import Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 _local = threading.local()
 
@@ -26,6 +26,7 @@ def set_run_context(
     reasoning_level: Optional[str] = None,
     api_keys: Optional[Dict[str, str]] = None,
     few_shot_policies: Optional[Dict[str, Dict[str, object]]] = None,
+    zero_data_retention: bool = False,
 ) -> None:
     """Set the full model context for the current thread (one call per run)."""
     _local.step_models = dict(step_models)
@@ -35,12 +36,13 @@ def set_run_context(
     _local.reasoning_level = reasoning_level
     _local.api_keys = dict(api_keys or {})
     _local.few_shot_policies = dict(few_shot_policies or {})
+    _local.zero_data_retention = bool(zero_data_retention)
 
 
 def clear_run_context() -> None:
     """Clear thread-local context (called after run completes)."""
     for attr in ("step_models", "step_reasoning", "active_model", "model_family",
-                 "reasoning_level", "api_keys", "few_shot_policies"):
+                 "reasoning_level", "api_keys", "few_shot_policies", "zero_data_retention"):
         try:
             delattr(_local, attr)
         except AttributeError:
@@ -96,3 +98,27 @@ def get_few_shot_policy(call_name: str) -> Optional[Dict[str, object]]:
     """Return the active harness few-shot policy for a prompt call, if any."""
     policies: Dict[str, Dict[str, object]] = getattr(_local, "few_shot_policies", {})
     return policies.get(str(call_name or "").strip()) or None
+
+
+def zero_data_retention() -> bool:
+    """Whether this thread's provider calls may only use zero-data-retention endpoints."""
+    return bool(getattr(_local, "zero_data_retention", False))
+
+
+def carry_zero_data_retention(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """Wrap ``fn`` so it keeps the calling thread's setting when a pool thread runs it.
+
+    The context is thread-local, so without this a pool worker would send the run's
+    structures with default routing.
+    """
+    required = zero_data_retention()
+
+    def wrapped(*args: Any, **kwargs: Any) -> Any:
+        previous = zero_data_retention()
+        _local.zero_data_retention = required or previous
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _local.zero_data_retention = previous
+
+    return wrapped
